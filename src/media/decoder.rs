@@ -1,17 +1,25 @@
-//! Backend-neutral audio decoder boundary. FFmpeg remains the implementation
-//! until the native pipeline reaches playback parity.
+//! Backend-neutral audio decoder boundary.
+//! FFmpeg remains the default until the native pipeline reaches parity.
 
+#[cfg(not(any(feature = "ffmpeg", feature = "native-audio")))]
+compile_error!("enable at least one audio backend: ffmpeg or native-audio");
+
+#[cfg(feature = "ffmpeg")]
 mod ffmpeg;
 #[cfg(feature = "native-audio")]
 mod native;
 
-use std::{io, process::ExitStatus, time::Duration};
+use std::{io, time::Duration};
+
+#[cfg(feature = "ffmpeg")]
+use std::process::ExitStatus;
 
 use gloamwire::voice::{VoiceOpusFrame, VoiceOpusFrameDuration, VoiceResult};
 use thiserror::Error;
 
 use super::PlayableMedia;
 
+#[cfg(feature = "ffmpeg")]
 pub use ffmpeg::{FfmpegOpusDecoder, FfmpegOpusStream};
 
 /// Complete owned Opus packet produced by the decoder.
@@ -45,6 +53,7 @@ impl EncodedOpusFrame {
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
+    #[cfg(feature = "ffmpeg")]
     #[error("failed to start FFmpeg backend `{binary}`: {source}")]
     Spawn {
         binary: String,
@@ -52,15 +61,18 @@ pub enum DecodeError {
         source: io::Error,
     },
 
+    #[cfg(feature = "ffmpeg")]
     #[error("FFmpeg child did not expose its Opus output pipe")]
     MissingStdout,
 
     #[error("decoder I/O failed: {0}")]
     Io(#[from] io::Error),
 
+    #[cfg(feature = "ffmpeg")]
     #[error("invalid FFmpeg Ogg/Opus stream: {0}")]
     InvalidOgg(String),
 
+    #[cfg(feature = "ffmpeg")]
     #[error("FFmpeg exited unsuccessfully with status {status}")]
     ProcessFailed { status: ExitStatus },
 
@@ -69,6 +81,9 @@ pub enum DecodeError {
 
     #[error("native audio decoder: {0}")]
     Native(&'static str),
+
+    #[error("audio backend configuration: {0}")]
+    Configuration(&'static str),
 }
 
 /// Playback controls applied when a decoder stream starts.
@@ -125,31 +140,80 @@ impl DecodeOptions {
 }
 
 /// Compatibility name for the existing FFmpeg-specific API.
+#[cfg(feature = "ffmpeg")]
 pub type FfmpegDecodeOptions = DecodeOptions;
 
+/// Selects the backend compiled into this binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioBackend {
+    Ffmpeg,
+    Native,
+}
+
+impl AudioBackend {
+    /// Validate the operator's selection instead of silently falling back.
+    pub fn configured() -> Result<Self, DecodeError> {
+        let requested = match std::env::var("SONORYN_AUDIO_BACKEND") {
+            Ok(value) => match value.as_str() {
+                "ffmpeg" => Self::Ffmpeg,
+                "native" => Self::Native,
+                _ => return Err(DecodeError::Configuration("expected ffmpeg or native")),
+            },
+            Err(std::env::VarError::NotPresent) => {
+                if cfg!(feature = "ffmpeg") {
+                    Self::Ffmpeg
+                } else {
+                    Self::Native
+                }
+            }
+            Err(_) => return Err(DecodeError::Configuration("invalid backend environment value")),
+        };
+        match requested {
+            Self::Ffmpeg if !cfg!(feature = "ffmpeg") => {
+                Err(DecodeError::Configuration("FFmpeg backend is not compiled in"))
+            }
+            Self::Native if !cfg!(feature = "native-audio") => {
+                Err(DecodeError::Configuration("rebuild with the native-audio feature"))
+            }
+            _ => Ok(requested),
+        }
+    }
+}
+
 /// Opens a stream of 48 kHz stereo Opus packets with fixed 20 ms durations.
-///
-/// Backend details stay within this module; playback owns pacing and recovery.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AudioDecoder {
-    backend: FfmpegOpusDecoder,
+    selected: Option<AudioBackend>,
+    #[cfg(feature = "ffmpeg")]
+    ffmpeg: FfmpegOpusDecoder,
     #[cfg(feature = "native-audio")]
     ipv4_only: bool,
-    native: bool,
+}
+
+impl Default for AudioDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioDecoder {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            native: std::env::var("SONORYN_AUDIO_BACKEND").as_deref() == Ok("native"),
-            ..Self::default()
+            selected: AudioBackend::configured().ok(),
+            #[cfg(feature = "ffmpeg")]
+            ffmpeg: FfmpegOpusDecoder::new(),
+            #[cfg(feature = "native-audio")]
+            ipv4_only: false,
         }
     }
 
     #[must_use]
     pub fn with_ipv4_only(mut self, ipv4_only: bool) -> Self {
-        self.backend = self.backend.with_ipv4_only(ipv4_only);
+        #[cfg(feature = "ffmpeg")]
+        {
+            self.ffmpeg = self.ffmpeg.with_ipv4_only(ipv4_only);
+        }
         #[cfg(feature = "native-audio")]
         {
             self.ipv4_only = ipv4_only;
@@ -166,18 +230,21 @@ impl AudioDecoder {
         media: &PlayableMedia,
         options: DecodeOptions,
     ) -> Result<AudioStream, DecodeError> {
-        if self.native {
+        match self.selected {
+            #[cfg(feature = "ffmpeg")]
+            Some(AudioBackend::Ffmpeg) => self
+                .ffmpeg
+                .open_with_options(media, options)
+                .map(|stream| AudioStream {
+                    backend: StreamBackend::Ffmpeg(stream),
+                }),
             #[cfg(feature = "native-audio")]
-            {
-                return native::NativeStream::open(media, options, self.ipv4_only)
-                    .map(|stream| AudioStream { backend: StreamBackend::Native(stream) });
-            }
-            #[cfg(not(feature = "native-audio"))]
-            return Err(DecodeError::Native("rebuild with the native-audio feature"));
+            Some(AudioBackend::Native) => native::NativeStream::open(media, options, self.ipv4_only)
+                .map(|stream| AudioStream {
+                    backend: StreamBackend::Native(stream),
+                }),
+            _ => Err(DecodeError::Configuration("selected backend is unavailable")),
         }
-        self.backend
-            .open_with_options(media, options)
-            .map(|stream| AudioStream { backend: StreamBackend::Ffmpeg(stream) })
     }
 }
 
@@ -189,6 +256,7 @@ pub struct AudioStream {
 
 #[derive(Debug)]
 enum StreamBackend {
+    #[cfg(feature = "ffmpeg")]
     Ffmpeg(FfmpegOpusStream),
     #[cfg(feature = "native-audio")]
     Native(native::NativeStream),
@@ -197,6 +265,7 @@ enum StreamBackend {
 impl AudioStream {
     pub async fn next_frame(&mut self) -> Result<Option<EncodedOpusFrame>, DecodeError> {
         match &mut self.backend {
+            #[cfg(feature = "ffmpeg")]
             StreamBackend::Ffmpeg(stream) => stream.next_frame().await,
             #[cfg(feature = "native-audio")]
             StreamBackend::Native(stream) => stream.next_frame().await,
@@ -205,6 +274,7 @@ impl AudioStream {
 
     pub async fn shutdown(&mut self) -> Result<(), DecodeError> {
         match &mut self.backend {
+            #[cfg(feature = "ffmpeg")]
             StreamBackend::Ffmpeg(stream) => stream.shutdown().await,
             #[cfg(feature = "native-audio")]
             StreamBackend::Native(stream) => {

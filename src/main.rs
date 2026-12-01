@@ -6,7 +6,10 @@ mod persistence;
 mod state;
 mod voice_manager;
 
-use std::{env, io, process::Output};
+use std::{env, io};
+
+#[cfg(feature = "ffmpeg")]
+use std::process::Output;
 
 use gloam_commands::{DispatchOutcome, Framework, Registration};
 use gloamwire::{
@@ -15,10 +18,11 @@ use gloamwire::{
     model::{GuildId, UserId},
 };
 use tokio::{
-    process::Command,
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
+#[cfg(feature = "ffmpeg")]
+use tokio::process::Command;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -26,6 +30,7 @@ use crate::{commands::command_list, state::AppState, voice_manager::VoiceManager
 
 type MainResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const GATEWAY_CONTROL_CAPACITY: usize = 64;
+#[cfg(feature = "ffmpeg")]
 const TOOL_VERSION_LIMIT: usize = 160;
 
 #[tokio::main]
@@ -271,10 +276,19 @@ fn registration_from_env() -> MainResult<Registration> {
 }
 
 async fn verify_runtime_dependencies() -> MainResult<()> {
-    verify_runtime_dependency("ffmpeg", &["-version"]).await?;
+    use sonoryn::media::AudioBackend;
+
+    match AudioBackend::configured()? {
+        AudioBackend::Native => info!("experimental native audio backend selected"),
+        AudioBackend::Ffmpeg => {
+            #[cfg(feature = "ffmpeg")]
+            verify_runtime_dependency("ffmpeg", &["-version"]).await?;
+        }
+    }
     Ok(())
 }
 
+#[cfg(feature = "ffmpeg")]
 async fn verify_runtime_dependency(binary: &str, args: &[&str]) -> MainResult<()> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -305,6 +319,7 @@ async fn verify_runtime_dependency(binary: &str, args: &[&str]) -> MainResult<()
     Ok(())
 }
 
+#[cfg(feature = "ffmpeg")]
 fn first_output_line(output: &Output) -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

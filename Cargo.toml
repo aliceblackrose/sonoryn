@@ -7,6 +7,8 @@ description = "A protocol-first Discord music bot built on Gloamwire"
 repository = "https://github.com/aliceblackrose/sonoryn"
 
 [features]
+default = ["ffmpeg"]
+ffmpeg = ["tokio/process"]
 # Experimental backend; FFmpeg stays the default during migration.
 native-audio = ["dep:symphonia", "dep:opus-pure", "dep:rubato", "dep:m3u8-rs"]
 
@@ -24,7 +26,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

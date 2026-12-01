@@ -153,7 +153,7 @@ impl StrawcoreResolver {
         let Target::Video(id) = target(&track.locator, false)? else {
             return Err(ResolveError::InvalidMediaUrl);
         };
-        let prefer_native = std::env::var("SONORYN_AUDIO_BACKEND").as_deref() == Ok("native");
+        let prefer_native = matches!(super::AudioBackend::configured(), Ok(super::AudioBackend::Native));
         let (media, direct) = self
             .run(move || {
                 let info = stream_extractor::stream_info(&id)

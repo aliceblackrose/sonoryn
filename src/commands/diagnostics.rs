@@ -1,13 +1,17 @@
+#[cfg(feature = "ffmpeg")]
 use std::{process::Output, time::Duration};
 
 use gloam_commands::prelude::*;
 use gloamwire::model::UserId;
+use sonoryn::media::AudioBackend;
+#[cfg(feature = "ffmpeg")]
 use tokio::process::Command;
 
 use super::ui::{self, ReplyUi};
 
 use crate::state::AppState;
 
+#[cfg(feature = "ffmpeg")]
 const TOOL_VERSION_LIMIT: usize = 120;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
@@ -25,13 +29,20 @@ pub(crate) async fn ping(ctx: Context<AppState>) -> Result<()> {
 pub(crate) async fn health(ctx: Context<AppState>) -> Result<()> {
     ctx.defer_ephemeral().await?;
 
-    let ffmpeg = tool_health("ffmpeg", &["-version"]).await;
+    let audio = match AudioBackend::configured() {
+        Ok(AudioBackend::Native) => "Native Rust (experimental; media not probed)".to_owned(),
+        #[cfg(feature = "ffmpeg")]
+        Ok(AudioBackend::Ffmpeg) => format!("FFmpeg — {}", tool_health("ffmpeg", &["-version"]).await),
+        #[cfg(not(feature = "ffmpeg"))]
+        Ok(AudioBackend::Ffmpeg) => "FFmpeg not compiled in".to_owned(),
+        Err(error) => error.to_string(),
+    };
 
     let mut embed = ui::notice("System health", "Runtime dependency check");
     embed.fields = vec![
         ui::field("Gateway", "Online"),
         ui::field("Resolver", "Strawcore 0.1 (upstream not probed)"),
-        ui::field("FFmpeg", ffmpeg),
+        ui::field("Audio backend", audio),
     ];
     ctx.reply_ephemeral_embed(embed).await?;
     Ok(())
@@ -104,6 +115,7 @@ pub(crate) async fn help(ctx: Context<AppState>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ffmpeg")]
 async fn tool_health(binary: &str, args: &[&str]) -> String {
     let output = match tokio::time::timeout(
         Duration::from_secs(5),
@@ -126,6 +138,7 @@ async fn tool_health(binary: &str, args: &[&str]) -> String {
     )
 }
 
+#[cfg(feature = "ffmpeg")]
 fn first_output_line(output: &Output) -> Option<String> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -137,6 +150,7 @@ fn first_output_line(output: &Output) -> Option<String> {
         .map(compact)
 }
 
+#[cfg(feature = "ffmpeg")]
 fn compact(value: &str) -> String {
     let mut chars = value.chars();
     let mut compacted: String = chars.by_ref().take(TOOL_VERSION_LIMIT).collect();
@@ -146,6 +160,7 @@ fn compact(value: &str) -> String {
     compacted
 }
 
+#[cfg(feature = "ffmpeg")]
 fn escape_inline_code(value: &str) -> String {
     value.replace('`', "ˋ").replace('@', "＠")
 }

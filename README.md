@@ -80,10 +80,10 @@ The decoder task communicates with the voice worker through a two-frame bounded 
 Install:
 
 - Rust 1.98 (the included `rust-toolchain.toml` selects it);
-- FFmpeg with `libopus` support available as `ffmpeg` on `PATH`;
+- FFmpeg with `libopus` support available as `ffmpeg` on `PATH` for the default backend;
 - a Discord application/bot with access to the target guild and permission to connect/speak in the target voice channel.
 
-Sonoryn performs a startup preflight for `ffmpeg -version`. Strawcore is linked into the application; no separate media extractor executable is required. Native resolution supports YouTube watch, short, live and YouTube Music watch URLs, as well as free-text search. Non-YouTube sources are currently unsupported.
+The default FFmpeg backend performs a startup preflight for `ffmpeg -version`. Strawcore is linked into the application; no separate media extractor executable is required. Native resolution supports YouTube watch, short, live and YouTube Music watch URLs, as well as free-text search. Non-YouTube sources are currently unsupported.
 
 Configure:
 
@@ -94,6 +94,21 @@ RUST_LOG=sonoryn=info,gloamwire=info,gloam_commands=info
 ```
 
 `SONORYN_DEV_GUILD_ID` makes slash-command registration guild-scoped so changes appear quickly. Without it, Sonoryn registers commands globally.
+
+## Experimental native audio
+
+The native Rust audio implementation is experimental and does not yet have full
+FFmpeg playback parity. To compile without the FFmpeg backend or its executable
+preflight:
+
+```bash
+cargo run --no-default-features --features native-audio
+```
+
+To compile both backends for comparison, run
+`SONORYN_AUDIO_BACKEND=native cargo run --features native-audio`. The default
+build and install/update scripts still use FFmpeg until the native backend is
+validated. See [native audio migration](docs/NATIVE_AUDIO.md) for limitations.
 
 ## Run the prototype
 

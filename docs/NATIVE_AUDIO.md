@@ -68,6 +68,15 @@ segment (up to 8 MiB) and the bounded manifest plan are buffered at a time.
 
 ## Phase 5 — Remove FFmpeg
 
+An experimental FFmpeg-free compile configuration is available:
+`cargo run --no-default-features --features native-audio`. It compiles out the
+legacy decoder, FFmpeg-only error variants and public exports, startup and
+health subprocess checks, and Sonoryn's direct Tokio process feature. Native is
+the implicit selection in this build; unsupported explicit selections fail
+startup. With both features, FFmpeg stays the default. CI now includes native-only
+and default backend checks. The existing install/update scripts and default
+FFmpeg feature remain pending full playback parity, CI and live voice validation.
+
 - [ ] Make the native backend default once parity and CI gates pass.
 - [ ] Remove FFmpeg implementation and compatibility exports, executable
       preflight, health check, install/update requirements and obsolete tests.
