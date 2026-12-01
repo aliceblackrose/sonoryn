@@ -45,7 +45,8 @@ impl NativeStream {
         ipv4_only: bool,
         volume: LiveVolume,
     ) -> Result<Self, DecodeError> {
-        let permit = WORKERS.try_acquire()
+        let permit = WORKERS
+            .try_acquire()
             .map_err(|_| DecodeError::Native("native decoder capacity reached"))?;
         let media = media.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -57,23 +58,21 @@ impl NativeStream {
             let _permit = permit;
             let status = Arc::new(AtomicU16::new(0));
             let source: Result<Box<dyn MediaSource>, DecodeError> = match media.delivery {
-                MediaDelivery::Direct => HttpSource::open(
-                    &media,
-                    ipv4_only,
-                    worker_cancel.clone(),
-                    status.clone(),
-                ).map(|source| Box::new(source) as Box<dyn MediaSource>),
+                MediaDelivery::Direct => {
+                    HttpSource::open(&media, ipv4_only, worker_cancel.clone(), status.clone())
+                        .map(|source| Box::new(source) as Box<dyn MediaSource>)
+                }
                 MediaDelivery::Hls => HlsSource::open(
                     &media,
                     ipv4_only,
                     worker_cancel.clone(),
                     status.clone(),
                     options,
-                ).map(|source| Box::new(source) as Box<dyn MediaSource>),
+                )
+                .map(|source| Box::new(source) as Box<dyn MediaSource>),
             };
-            let result = source.and_then(|source| {
-                decode(source, options, &sender, &worker_cancel, &volume)
-            });
+            let result =
+                source.and_then(|source| decode(source, options, &sender, &worker_cancel, &volume));
             if !worker_cancel.load(Ordering::Relaxed) {
                 let code = status.load(Ordering::Relaxed);
                 let terminal = if code != 0 {
@@ -103,7 +102,9 @@ impl NativeStream {
             }
             None => {
                 self.finished = true;
-                Err(DecodeError::Native("decoder worker stopped without terminal event"))
+                Err(DecodeError::Native(
+                    "decoder worker stopped without terminal event",
+                ))
             }
         }
     }
@@ -141,7 +142,12 @@ fn decode(
     let track = format
         .tracks()
         .iter()
-        .find(|track| matches!(track.codec_params.codec, CODEC_TYPE_OPUS | CODEC_TYPE_AAC | CODEC_TYPE_PCM_S16LE))
+        .find(|track| {
+            matches!(
+                track.codec_params.codec,
+                CODEC_TYPE_OPUS | CODEC_TYPE_AAC | CODEC_TYPE_PCM_S16LE
+            )
+        })
         .ok_or(DecodeError::Native("unsupported or missing audio track"))?;
     let id = track.id;
     let params = track.codec_params.clone();
@@ -149,7 +155,9 @@ fn decode(
     let mut decoder = None;
     let mut preskip = 0;
     let rate = if params.codec == CODEC_TYPE_OPUS {
-        let head = params.extra_data.as_deref()
+        let head = params
+            .extra_data
+            .as_deref()
             .ok_or(DecodeError::Native("missing Opus codec header"))?;
         let (skip, gain) = opus_header(head)?;
         let mut codec = OpusDecoder::new(48_000, 2)
@@ -159,10 +167,14 @@ fn decode(
         opus = Some(codec);
         48_000
     } else {
-        decoder = Some(symphonia::default::get_codecs()
-            .make(&params, &DecoderOptions::default())
-            .map_err(|_| DecodeError::Native("audio decoder initialization failed"))?);
-        params.sample_rate.ok_or(DecodeError::Native("missing sample rate"))?
+        decoder = Some(
+            symphonia::default::get_codecs()
+                .make(&params, &DecoderOptions::default())
+                .map_err(|_| DecodeError::Native("audio decoder initialization failed"))?,
+        );
+        params
+            .sample_rate
+            .ok_or(DecodeError::Native("missing sample rate"))?
     };
     let mut pcm = Pcm::new(rate, options, sender, cancel, volume)?;
     let mut opus_pcm = vec![0.0; 5760 * 2];
@@ -184,7 +196,8 @@ fn decode(
             if samples == 0 || samples > 5760 {
                 return Err(DecodeError::Native("invalid Opus packet duration"));
             }
-            let frames = opus.decode(&packet.data, samples, &mut opus_pcm)
+            let frames = opus
+                .decode(&packet.data, samples, &mut opus_pcm)
                 .map_err(|_| DecodeError::Native("Opus decode failed"))?;
             let skip = preskip.min(frames);
             preskip -= skip;
@@ -193,7 +206,8 @@ fn decode(
                 pcm.push(&opus_pcm[skip * 2..end * 2], 2)?;
             }
         } else if let Some(decoder) = decoder.as_mut() {
-            let decoded = decoder.decode(&packet)
+            let decoded = decoder
+                .decode(&packet)
                 .map_err(|_| DecodeError::Native("audio decode failed"))?;
             let spec = *decoded.spec();
             if spec.rate != rate || !(1..=2).contains(&spec.channels.count()) {
@@ -267,7 +281,10 @@ mod tests {
             while let Ok(message) = receiver.try_recv() {
                 let frame = message.expect("frame").expect("audio packet");
                 assert_eq!(frame.duration(), VoiceOpusFrameDuration::TwentyMs);
-                assert_eq!(opus_pure::packet::samples_48k(frame.payload()).unwrap(), 960);
+                assert_eq!(
+                    opus_pure::packet::samples_48k(frame.payload()).unwrap(),
+                    960
+                );
                 count += 1;
             }
             assert_eq!(count, 2);
@@ -284,7 +301,7 @@ mod tests {
                 .with_volume_percent(0),
             &sender,
             &AtomicBool::new(false),
-                &LiveVolume::new(0),
+            &LiveVolume::new(0),
         )
         .expect("decode and seek");
         assert!(receiver.try_recv().unwrap().unwrap().is_some());

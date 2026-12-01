@@ -69,14 +69,21 @@ impl Fetcher {
             }
         }
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        Ok(Self { client, headers, cancel, status })
+        Ok(Self {
+            client,
+            headers,
+            cancel,
+            status,
+        })
     }
 
     fn get(&self, url: &Url, limit: usize) -> Result<(Url, Vec<u8>), DecodeError> {
         if self.cancel.load(Ordering::Relaxed) || !valid_media_url(url.as_str()) {
             return Err(DecodeError::Native("HLS cancelled or untrusted URL"));
         }
-        let response = self.client.get(url.clone())
+        let response = self
+            .client
+            .get(url.clone())
             .headers(self.headers.clone())
             .send()
             .map_err(|_| DecodeError::Native("HLS HTTP request failed"))?;
@@ -90,7 +97,9 @@ impl Fetcher {
         }
         let resolved = response.url().clone();
         let mut bytes = Vec::new();
-        response.take(limit as u64 + 1).read_to_end(&mut bytes)
+        response
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|_| DecodeError::Native("HLS response read failed"))?;
         if bytes.is_empty() || bytes.len() > limit {
             return Err(DecodeError::Native("empty or oversized HLS response"));
@@ -109,7 +118,9 @@ impl Fetcher {
                 || line.starts_with("#EXT-X-PART:")
                 || line.starts_with("#EXT-X-SKIP:")
         }) {
-            return Err(DecodeError::Native("unsupported encrypted or partial HLS playlist"));
+            return Err(DecodeError::Native(
+                "unsupported encrypted or partial HLS playlist",
+            ));
         }
         let playlist = m3u8_rs::parse_playlist_res(&bytes)
             .map_err(|_| DecodeError::Native("invalid HLS manifest"))?;
@@ -118,7 +129,9 @@ impl Fetcher {
 }
 
 fn trusted_join(base: &Url, uri: &str) -> Result<Url, DecodeError> {
-    let url = base.join(uri).map_err(|_| DecodeError::Native("invalid HLS URI"))?;
+    let url = base
+        .join(uri)
+        .map_err(|_| DecodeError::Native("invalid HLS URI"))?;
     if !valid_media_url(url.as_str()) {
         return Err(DecodeError::Native("untrusted HLS URI"));
     }
@@ -127,17 +140,24 @@ fn trusted_join(base: &Url, uri: &str) -> Result<Url, DecodeError> {
 
 fn audio_uri(master: &MasterPlaylist) -> Result<&str, DecodeError> {
     // Prefer a default audio rendition; otherwise an audio-only AAC variant.
-    if let Some(uri) = master.alternatives.iter()
+    if let Some(uri) = master
+        .alternatives
+        .iter()
         .filter(|media| media.media_type == AlternativeMediaType::Audio && media.default)
         .find_map(|media| media.uri.as_deref())
     {
         return Ok(uri);
     }
-    master.variants.iter()
+    master
+        .variants
+        .iter()
         .filter(|variant| {
-            !variant.is_i_frame && variant.codecs.as_deref().is_some_and(|codecs| {
-                codecs.split(',').all(|codec| codec.trim().starts_with("mp4a."))
-            })
+            !variant.is_i_frame
+                && variant.codecs.as_deref().is_some_and(|codecs| {
+                    codecs
+                        .split(',')
+                        .all(|codec| codec.trim().starts_with("mp4a."))
+                })
         })
         .max_by_key(|variant| variant.bandwidth)
         .map(|variant| variant.uri.as_str())
@@ -153,14 +173,22 @@ struct Plan {
 }
 
 fn plan(base: &Url, playlist: &MediaPlaylist, next: Option<u64>) -> Result<Plan, DecodeError> {
-    if playlist.i_frames_only || playlist.segments.is_empty() || playlist.segments.len() > MAX_SEGMENTS {
+    if playlist.i_frames_only
+        || playlist.segments.is_empty()
+        || playlist.segments.len() > MAX_SEGMENTS
+    {
         return Err(DecodeError::Native("unsupported HLS playlist size or type"));
     }
-    let end_seq = playlist.media_sequence.checked_add(playlist.segments.len() as u64)
+    let end_seq = playlist
+        .media_sequence
+        .checked_add(playlist.segments.len() as u64)
         .ok_or(DecodeError::Native("HLS sequence overflow"))?;
     let first = next.unwrap_or_else(|| {
-        if playlist.end_list { playlist.media_sequence }
-        else { end_seq.saturating_sub(3).max(playlist.media_sequence) }
+        if playlist.end_list {
+            playlist.media_sequence
+        } else {
+            end_seq.saturating_sub(3).max(playlist.media_sequence)
+        }
     });
     if first < playlist.media_sequence || first > end_seq {
         return Err(DecodeError::Native("HLS live window lost"));
@@ -169,11 +197,15 @@ fn plan(base: &Url, playlist: &MediaPlaylist, next: Option<u64>) -> Result<Plan,
     let mut segments = VecDeque::new();
     for (index, segment) in playlist.segments.iter().enumerate() {
         if segment.key.is_some() || segment.byte_range.is_some() || segment.discontinuity {
-            return Err(DecodeError::Native("unsupported HLS key, range or discontinuity"));
+            return Err(DecodeError::Native(
+                "unsupported HLS key, range or discontinuity",
+            ));
         }
         if let Some(map) = &segment.map {
             if map.byte_range.is_some() {
-                return Err(DecodeError::Native("HLS byte-range initialization is unsupported"));
+                return Err(DecodeError::Native(
+                    "HLS byte-range initialization is unsupported",
+                ));
             }
             let url = trusted_join(base, &map.uri)?;
             if init.as_ref().is_some_and(|old| old != &url) {
@@ -183,12 +215,16 @@ fn plan(base: &Url, playlist: &MediaPlaylist, next: Option<u64>) -> Result<Plan,
         }
         if playlist.media_sequence + index as u64 >= first {
             if init.is_none() {
-                return Err(DecodeError::Native("HLS requires fragmented MP4 initialization"));
+                return Err(DecodeError::Native(
+                    "HLS requires fragmented MP4 initialization",
+                ));
             }
             segments.push_back(trusted_join(base, &segment.uri)?);
         }
     }
-    let map = init.ok_or(DecodeError::Native("HLS requires fragmented MP4 initialization"))?;
+    let map = init.ok_or(DecodeError::Native(
+        "HLS requires fragmented MP4 initialization",
+    ))?;
     Ok(Plan {
         map,
         segments,
@@ -222,7 +258,9 @@ impl HlsSource {
             (url, parsed) = fetcher.playlist(&rendition)?;
         }
         let Playlist::MediaPlaylist(playlist) = parsed else {
-            return Err(DecodeError::Native("nested HLS master playlist unsupported"));
+            return Err(DecodeError::Native(
+                "nested HLS master playlist unsupported",
+            ));
         };
         if !playlist.end_list && !options.start_at().is_zero() {
             return Err(DecodeError::Native("live HLS seeking is unsupported"));
@@ -300,7 +338,10 @@ impl Seek for HlsSource {
         {
             Ok(self.position)
         } else {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "HLS source is sequential"))
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HLS source is sequential",
+            ))
         }
     }
 }

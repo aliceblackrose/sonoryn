@@ -15,8 +15,8 @@ use strawcore_core::{
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
-    MAX_PLAYLIST_ITEMS, MediaContainer, MediaDelivery, PlayableMedia, ResolveError, ResolveFuture, ResolvedTrack, Track,
-    TrackMetadata, TrackRequest, TrackResolver, TrackSource,
+    MAX_PLAYLIST_ITEMS, MediaContainer, MediaDelivery, PlayableMedia, ResolveError, ResolveFuture,
+    ResolvedTrack, Track, TrackMetadata, TrackRequest, TrackResolver, TrackSource,
 };
 
 const BACKEND: &str = "strawcore";
@@ -432,7 +432,12 @@ fn container_hint(url: &str) -> MediaContainer {
     let Ok(url) = reqwest::Url::parse(url) else {
         return MediaContainer::Unknown;
     };
-    match url.query_pairs().find(|(key, _)| key == "mime").as_ref().map(|(_, value)| value.as_ref()) {
+    match url
+        .query_pairs()
+        .find(|(key, _)| key == "mime")
+        .as_ref()
+        .map(|(_, value)| value.as_ref())
+    {
         Some("audio/webm" | "video/webm") => MediaContainer::Webm,
         Some("audio/mp4" | "video/mp4") => MediaContainer::Mp4,
         _ => MediaContainer::Unknown,

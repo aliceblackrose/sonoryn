@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gloamwire::voice::VoiceOpusFrameDuration;
 use opus_pure::{Application, OpusEncoder};
-use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use tokio::sync::mpsc;
 
 use super::super::{DecodeError, DecodeOptions, EncodedOpusFrame, LiveVolume};
@@ -62,7 +64,9 @@ impl<'a> Pcm<'a> {
                 .map_err(|_| DecodeError::Native("resampler initialization failed"))?,
             )
         };
-        let delay = resampler.as_ref().map_or(0, |resampler| resampler.output_delay());
+        let delay = resampler
+            .as_ref()
+            .map_or(0, |resampler| resampler.output_delay());
         let skip = u64::try_from(options.start_at().as_nanos() * u128::from(RATE) / 1_000_000_000)
             .map_err(|_| DecodeError::Native("seek offset too large"))?;
         Ok(Self {
@@ -149,7 +153,9 @@ impl<'a> Pcm<'a> {
         // encoding. Already queued packets drain at the previous gain.
         apply_volume(&mut self.frame, self.volume);
         let mut packet = vec![0; 4000];
-        let len = self.encoder.encode(&self.frame, FRAME, &mut packet)
+        let len = self
+            .encoder
+            .encode(&self.frame, FRAME, &mut packet)
             .map_err(|_| DecodeError::Native("Opus encoding failed"))?;
         packet.truncate(len);
         if opus_pure::packet::samples_48k(&packet).ok() != Some(FRAME) {
@@ -157,7 +163,10 @@ impl<'a> Pcm<'a> {
         }
         self.frame.clear();
         self.sender
-            .blocking_send(Ok(Some(EncodedOpusFrame::new(packet, VoiceOpusFrameDuration::TwentyMs))))
+            .blocking_send(Ok(Some(EncodedOpusFrame::new(
+                packet,
+                VoiceOpusFrameDuration::TwentyMs,
+            ))))
             .map_err(|_| DecodeError::Native("cancelled"))
     }
 

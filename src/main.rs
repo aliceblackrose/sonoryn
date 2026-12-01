@@ -14,6 +14,7 @@ use gloamwire::{
     gateway::{GatewayConfig, GatewayConnection, GatewayEvent, GatewayIntents, TypedDispatchEvent},
     model::{GuildId, UserId},
 };
+
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
