@@ -6,6 +6,10 @@ rust-version = "1.98"
 description = "A protocol-first Discord music bot built on Gloamwire"
 repository = "https://github.com/aliceblackrose/sonoryn"
 
+[features]
+# Experimental backend; FFmpeg stays the default during migration.
+native-audio = ["dep:symphonia", "dep:opus-pure", "dep:rubato"]
+
 [dependencies]
 gloam-commands = { git = "https://github.com/aliceblackrose/gloam-macro-commands", rev = "6298b08793768f65da6cdcd88fb9e7bf0a7cb77d", features = ["tracing"] }
 gloamwire = { git = "https://github.com/aliceblackrose/gloamwire", rev = "86633878229c4cbfaedfe2c5c524186f7bd683f9", features = ["cache", "tracing", "voice"] }
@@ -23,6 +27,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+symphonia = { version = "=0.5.5", default-features = false, features = ["mkv", "isomp4", "aac", "ogg", "wav", "pcm"], optional = true }
+opus-pure = { version = "=0.2.4", optional = true }
+rubato = { version = "=0.16.2", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -2,6 +2,8 @@
 //! until the native pipeline reaches playback parity.
 
 mod ffmpeg;
+#[cfg(feature = "native-audio")]
+mod native;
 
 use std::{io, process::ExitStatus, time::Duration};
 
@@ -64,6 +66,9 @@ pub enum DecodeError {
 
     #[error("media server returned HTTP {0}")]
     MediaHttpStatus(u16),
+
+    #[error("native audio decoder: {0}")]
+    Native(&'static str),
 }
 
 /// Playback controls applied when a decoder stream starts.
@@ -128,55 +133,88 @@ pub type FfmpegDecodeOptions = DecodeOptions;
 #[derive(Debug, Clone, Default)]
 pub struct AudioDecoder {
     backend: FfmpegOpusDecoder,
+    #[cfg(feature = "native-audio")]
+    ipv4_only: bool,
+    native: bool,
 }
 
 impl AudioDecoder {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restrict media HTTP connections to IPv4 without changing host networking.
-    #[must_use]
-    pub fn with_ipv4_only(self, ipv4_only: bool) -> Self {
         Self {
-            backend: self.backend.with_ipv4_only(ipv4_only),
+            native: std::env::var("SONORYN_AUDIO_BACKEND").as_deref() == Ok("native"),
+            ..Self::default()
         }
     }
 
-    /// Open a stream with default playback controls.
+    #[must_use]
+    pub fn with_ipv4_only(mut self, ipv4_only: bool) -> Self {
+        self.backend = self.backend.with_ipv4_only(ipv4_only);
+        #[cfg(feature = "native-audio")]
+        {
+            self.ipv4_only = ipv4_only;
+        }
+        self
+    }
+
     pub fn open(&self, media: &PlayableMedia) -> Result<AudioStream, DecodeError> {
         self.open_with_options(media, DecodeOptions::default())
     }
 
-    /// Open a stream at the requested playback position and attenuation.
     pub fn open_with_options(
         &self,
         media: &PlayableMedia,
         options: DecodeOptions,
     ) -> Result<AudioStream, DecodeError> {
+        if self.native {
+            #[cfg(feature = "native-audio")]
+            {
+                if media.delivery == super::MediaDelivery::Hls {
+                    return Err(DecodeError::Native("HLS is not supported yet"));
+                }
+                return native::NativeStream::open(media, options, self.ipv4_only)
+                    .map(|stream| AudioStream { backend: StreamBackend::Native(stream) });
+            }
+            #[cfg(not(feature = "native-audio"))]
+            return Err(DecodeError::Native("rebuild with the native-audio feature"));
+        }
         self.backend
             .open_with_options(media, options)
-            .map(|backend| AudioStream { backend })
+            .map(|stream| AudioStream { backend: StreamBackend::Ffmpeg(stream) })
     }
 }
 
-/// Pull-based encoded stream. Dropping it must release backend resources.
-///
-/// The caller owns pacing and applies backpressure by requesting frames only
-/// when ready. End of stream is distinct from a decoder failure.
+/// Pull-based encoded stream. Playback owns pacing and backpressure.
 #[derive(Debug)]
 pub struct AudioStream {
-    backend: FfmpegOpusStream,
+    backend: StreamBackend,
+}
+
+#[derive(Debug)]
+enum StreamBackend {
+    Ffmpeg(FfmpegOpusStream),
+    #[cfg(feature = "native-audio")]
+    Native(native::NativeStream),
 }
 
 impl AudioStream {
     pub async fn next_frame(&mut self) -> Result<Option<EncodedOpusFrame>, DecodeError> {
-        self.backend.next_frame().await
+        match &mut self.backend {
+            StreamBackend::Ffmpeg(stream) => stream.next_frame().await,
+            #[cfg(feature = "native-audio")]
+            StreamBackend::Native(stream) => stream.next_frame().await,
+        }
     }
 
     pub async fn shutdown(&mut self) -> Result<(), DecodeError> {
-        self.backend.shutdown().await
+        match &mut self.backend {
+            StreamBackend::Ffmpeg(stream) => stream.shutdown().await,
+            #[cfg(feature = "native-audio")]
+            StreamBackend::Native(stream) => {
+                stream.cancel();
+                Ok(())
+            }
+        }
     }
 }
 

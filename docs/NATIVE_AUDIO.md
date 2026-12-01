@@ -15,7 +15,7 @@ an audio-only migration; existing native non-audio dependencies remain.
 
 ## Phase 2 — Native direct-media playback
 
-- [ ] Implement a bounded, cancellation-aware HTTPS media source with validated
+- [x] Implement a bounded, cancellation-aware HTTPS media source with validated
       range responses, redirects, timeouts, IPv4 configuration, and redacted errors.
 - [ ] Add container/codec hints to ephemeral PlayableMedia and codec-aware
       Strawcore selection; retain supported AAC and muxed alternatives.
@@ -23,7 +23,18 @@ an audio-only migration; existing native non-audio dependencies remain.
       after API, conformance, licensing, and dependency-tree review.
 - [ ] Implement WebM/Opus and MP4/AAC transcoding to 48 kHz stereo, 960 samples
       per channel per packet. Test mono, stereo, resampling, attenuation and EOF.
-- [ ] Keep FFmpeg available for comparison while testing a native opt-in backend.
+- [x] Keep FFmpeg available for comparison while testing a native opt-in backend.
+
+Experimental direct playback: build with `cargo build --features native-audio`
+and set `SONORYN_AUDIO_BACKEND=native`. Initial implementation uses pinned
+Symphonia 0.5.5, opus-pure 0.2.4 and Rubato 0.16.2. These are API-reviewed,
+not conformance- or build-validated in the editing environment. Only strict
+HTTP 206 sources are accepted. Seek currently decodes and discards from the
+start, so long seeks may exceed the existing stall deadline. HLS fails explicitly.
+The backend retains a maximum of one extra encoded frame and 256 KiB range cache.
+Native audio work is bounded to 64 blocking workers; dropping the stream closes
+its channel and signals cancellation, but an in-flight HTTP request may finish
+before the worker exits. FFmpeg is still the default.
 
 ## Phase 3 — Opus passthrough and playback parity
 

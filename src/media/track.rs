@@ -139,11 +139,20 @@ impl Track {
     }
 }
 
+/// Delivery protocol for an ephemeral media locator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaDelivery {
+    #[default]
+    Direct,
+    Hls,
+}
+
 /// Ephemeral direct-media information used only by the decoder boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayableMedia {
     pub url: String,
     pub http_headers: Vec<(String, String)>,
+    pub delivery: MediaDelivery,
 }
 
 impl PlayableMedia {
@@ -152,7 +161,14 @@ impl PlayableMedia {
         Self {
             url: url.into(),
             http_headers: Vec::new(),
+            delivery: MediaDelivery::Direct,
         }
+    }
+
+    #[must_use]
+    pub const fn with_delivery(mut self, delivery: MediaDelivery) -> Self {
+        self.delivery = delivery;
+        self
     }
 
     #[must_use]

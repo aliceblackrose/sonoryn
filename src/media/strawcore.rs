@@ -15,7 +15,7 @@ use strawcore_core::{
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
-    MAX_PLAYLIST_ITEMS, PlayableMedia, ResolveError, ResolveFuture, ResolvedTrack, Track,
+    MAX_PLAYLIST_ITEMS, MediaDelivery, PlayableMedia, ResolveError, ResolveFuture, ResolvedTrack, Track,
     TrackMetadata, TrackRequest, TrackResolver, TrackSource,
 };
 
@@ -182,7 +182,12 @@ impl StrawcoreResolver {
                             .filter(|url| valid_media_url(url))
                     })
                     .ok_or(ResolveError::InvalidMediaUrl)?;
-                Ok((PlayableMedia::new(url), direct.is_some()))
+                let delivery = if direct.is_some() {
+                    MediaDelivery::Direct
+                } else {
+                    MediaDelivery::Hls
+                };
+                Ok((PlayableMedia::new(url).with_delivery(delivery), direct.is_some()))
             })
             .await?;
         self.check_media_access(&media, direct).await?;
@@ -411,7 +416,7 @@ fn target(input: &str, prefer_playlist: bool) -> Result<Target, ResolveError> {
         .ok_or(ResolveError::UnsupportedSource)
 }
 
-fn valid_media_url(url: &str) -> bool {
+pub(super) fn valid_media_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "https"
             && url.username().is_empty()
