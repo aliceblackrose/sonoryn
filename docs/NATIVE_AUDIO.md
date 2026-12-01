@@ -38,6 +38,14 @@ before the worker exits. FFmpeg is still the default.
 
 ## Phase 3 — Opus passthrough and playback parity
 
+Added local generated WAV fixtures (48 kHz stereo and 44.1 kHz mono), seek
+and EOF-padding checks, cancellation checks, and Opus header validation. These
+must pass CI before being considered verified. Passthrough is deliberately not
+enabled yet: packet duration alone does not establish correct pre-skip, final
+padding, gain, or seek behaviour. The native path always transcodes for now.
+The resolver ranks advisory WebM/MP4 MIME hints only in native mode, and the
+decoder still probes actual bytes. Ephemeral media Debug output is redacted.
+
 - [ ] Validate packet duration, channel mapping, gain, delay, pre-roll and
       seek boundaries before passthrough; transcode incompatible packets.
 - [ ] Verify seek, pause, skip, volume, restart recovery, HTTP failure

@@ -131,15 +131,11 @@ fn decode(
     let rate = if params.codec == CODEC_TYPE_OPUS {
         let head = params.extra_data.as_deref()
             .ok_or(DecodeError::Native("missing Opus codec header"))?;
-        if head.len() < 19 || &head[..8] != b"OpusHead" || head[8] > 15
-            || !(1..=2).contains(&head[9]) || head[18] != 0
-        {
-            return Err(DecodeError::Native("unsupported Opus channel mapping"));
-        }
+        let (skip, gain) = opus_header(head)?;
         let mut codec = OpusDecoder::new(48_000, 2)
             .map_err(|_| DecodeError::Native("Opus decoder initialization failed"))?;
-        codec.gain_q8 = i32::from(i16::from_le_bytes([head[16], head[17]]));
-        preskip = usize::from(u16::from_le_bytes([head[10], head[11]]));
+        codec.gain_q8 = gain;
+        preskip = skip;
         opus = Some(codec);
         48_000
     } else {
@@ -189,4 +185,115 @@ fn decode(
         }
     }
     pcm.finish()
+}
+
+fn opus_header(head: &[u8]) -> Result<(usize, i32), DecodeError> {
+    if head.len() < 19
+        || &head[..8] != b"OpusHead"
+        || head[8] > 15
+        || !(1..=2).contains(&head[9])
+        || head[18] != 0
+    {
+        return Err(DecodeError::Native("unsupported Opus channel mapping"));
+    }
+    Ok((
+        usize::from(u16::from_le_bytes([head[10], head[11]])),
+        i32::from(i16::from_le_bytes([head[16], head[17]])),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Cursor, sync::atomic::AtomicBool, time::Duration};
+
+    use gloamwire::voice::VoiceOpusFrameDuration;
+    use tokio::sync::mpsc;
+
+    use super::{decode, opus_header};
+    use crate::media::DecodeOptions;
+
+    fn wav(rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+        let data_size = (frames * usize::from(channels) * 2) as u32;
+        let mut data = Vec::new();
+        data.extend(b"RIFF");
+        data.extend((36 + data_size).to_le_bytes());
+        data.extend(b"WAVEfmt ");
+        data.extend(16_u32.to_le_bytes());
+        data.extend(1_u16.to_le_bytes());
+        data.extend(channels.to_le_bytes());
+        data.extend(rate.to_le_bytes());
+        data.extend((rate * u32::from(channels) * 2).to_le_bytes());
+        data.extend((channels * 2).to_le_bytes());
+        data.extend(16_u16.to_le_bytes());
+        data.extend(b"data");
+        data.extend(data_size.to_le_bytes());
+        data.resize(data.len() + data_size as usize, 0);
+        data
+    }
+
+    #[test]
+    fn local_wav_produces_discord_frames_without_ffmpeg() {
+        for (rate, channels, samples) in [(48_000, 2, 1920), (44_100, 1, 1764)] {
+            let (sender, mut receiver) = mpsc::channel(8);
+            decode(
+                Box::new(Cursor::new(wav(rate, channels, samples))),
+                DecodeOptions::default(),
+                &sender,
+                &AtomicBool::new(false),
+            )
+            .expect("decode WAV");
+            let mut count = 0;
+            while let Ok(message) = receiver.try_recv() {
+                let frame = message.expect("frame").expect("audio packet");
+                assert_eq!(frame.duration(), VoiceOpusFrameDuration::TwentyMs);
+                assert_eq!(opus_pure::packet::samples_48k(frame.payload()).unwrap(), 960);
+                count += 1;
+            }
+            assert_eq!(count, 2);
+        }
+    }
+
+    #[test]
+    fn seek_discards_output_and_final_packet_is_padded() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        decode(
+            Box::new(Cursor::new(wav(48_000, 1, 1500))),
+            DecodeOptions::new()
+                .with_start_at(Duration::from_millis(20))
+                .with_volume_percent(0),
+            &sender,
+            &AtomicBool::new(false),
+        )
+        .expect("decode and seek");
+        assert!(receiver.try_recv().unwrap().unwrap().is_some());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelled_decoder_does_not_emit_frames() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        assert!(
+            decode(
+                Box::new(Cursor::new(wav(48_000, 2, 1920))),
+                DecodeOptions::default(),
+                &sender,
+                &AtomicBool::new(true),
+            )
+            .is_err()
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn opus_header_rejects_multistream_and_preserves_gain() {
+        let mut head = [0; 19];
+        head[..8].copy_from_slice(b"OpusHead");
+        head[8] = 1;
+        head[9] = 2;
+        head[10..12].copy_from_slice(&312_u16.to_le_bytes());
+        head[16..18].copy_from_slice(&(-128_i16).to_le_bytes());
+        assert_eq!(opus_header(&head).unwrap(), (312, -128));
+        head[18] = 1;
+        assert!(opus_header(&head).is_err());
+    }
 }

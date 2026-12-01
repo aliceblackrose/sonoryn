@@ -10,6 +10,6 @@ pub use decoder::{
 pub use resolver::{MAX_PLAYLIST_ITEMS, ResolveError, ResolveFuture, TrackResolver};
 pub use strawcore::StrawcoreResolver;
 pub use track::{
-    MediaDelivery, PlayableMedia, RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest,
+    MediaContainer, MediaDelivery, PlayableMedia, RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest,
     TrackSource,
 };

@@ -15,7 +15,7 @@ use strawcore_core::{
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
-    MAX_PLAYLIST_ITEMS, MediaDelivery, PlayableMedia, ResolveError, ResolveFuture, ResolvedTrack, Track,
+    MAX_PLAYLIST_ITEMS, MediaContainer, MediaDelivery, PlayableMedia, ResolveError, ResolveFuture, ResolvedTrack, Track,
     TrackMetadata, TrackRequest, TrackResolver, TrackSource,
 };
 
@@ -153,6 +153,7 @@ impl StrawcoreResolver {
         let Target::Video(id) = target(&track.locator, false)? else {
             return Err(ResolveError::InvalidMediaUrl);
         };
+        let prefer_native = std::env::var("SONORYN_AUDIO_BACKEND").as_deref() == Ok("native");
         let (media, direct) = self
             .run(move || {
                 let info = stream_extractor::stream_info(&id)
@@ -164,7 +165,18 @@ impl StrawcoreResolver {
                     .audio_streams
                     .iter()
                     .filter(|stream| !stream.is_descriptive && valid_media_url(&stream.url))
-                    .max_by_key(|stream| stream.average_bitrate_kbps.unwrap_or_default())
+                    .max_by_key(|stream| {
+                        let priority = if prefer_native {
+                            match container_hint(&stream.url) {
+                                MediaContainer::Webm => 2,
+                                MediaContainer::Mp4 => 1,
+                                MediaContainer::Unknown => 0,
+                            }
+                        } else {
+                            0
+                        };
+                        (priority, stream.average_bitrate_kbps.unwrap_or_default())
+                    })
                     .map(|stream| stream.url.as_str());
                 // A progressive muxed stream can carry audio when audio-only
                 // formats are absent; FFmpeg drops the video track.
@@ -187,7 +199,12 @@ impl StrawcoreResolver {
                 } else {
                     MediaDelivery::Hls
                 };
-                Ok((PlayableMedia::new(url).with_delivery(delivery), direct.is_some()))
+                Ok((
+                    PlayableMedia::new(url)
+                        .with_delivery(delivery)
+                        .with_container(container_hint(url)),
+                    direct.is_some(),
+                ))
             })
             .await?;
         self.check_media_access(&media, direct).await?;
@@ -414,6 +431,17 @@ fn target(input: &str, prefer_playlist: bool) -> Result<Target, ResolveError> {
     }
     list.map(Target::Playlist)
         .ok_or(ResolveError::UnsupportedSource)
+}
+
+fn container_hint(url: &str) -> MediaContainer {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return MediaContainer::Unknown;
+    };
+    match url.query_pairs().find(|(key, _)| key == "mime").as_ref().map(|(_, value)| value.as_ref()) {
+        Some("audio/webm" | "video/webm") => MediaContainer::Webm,
+        Some("audio/mp4" | "video/mp4") => MediaContainer::Mp4,
+        _ => MediaContainer::Unknown,
+    }
 }
 
 pub(super) fn valid_media_url(url: &str) -> bool {

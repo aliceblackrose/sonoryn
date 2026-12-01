@@ -38,7 +38,7 @@ impl<'a> Pcm<'a> {
         if !(8_000..=192_000).contains(&rate) {
             return Err(DecodeError::Native("unsupported PCM sample rate"));
         }
-        let mut encoder = OpusEncoder::new(RATE, 2, Application::Audio)
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio)
             .map_err(|_| DecodeError::Native("Opus encoder initialization failed"))?;
         encoder.bitrate_bps = 96_000;
         let resampler = if rate == RATE {

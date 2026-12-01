@@ -97,7 +97,9 @@ impl FfmpegOpusDecoder {
             command.arg("-headers").arg(headers);
         }
         if !options.start_at().is_zero() {
-            command.arg("-ss").arg(format_seek_offset(options.start_at()));
+            command
+                .arg("-ss")
+                .arg(format_seek_offset(options.start_at()));
         }
 
         command

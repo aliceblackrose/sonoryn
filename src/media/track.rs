@@ -147,12 +147,22 @@ pub enum MediaDelivery {
     Hls,
 }
 
+/// Advisory container hint, never a substitute for probing the media bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MediaContainer {
+    #[default]
+    Unknown,
+    Webm,
+    Mp4,
+}
+
 /// Ephemeral direct-media information used only by the decoder boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlayableMedia {
     pub url: String,
     pub http_headers: Vec<(String, String)>,
     pub delivery: MediaDelivery,
+    pub container: MediaContainer,
 }
 
 impl PlayableMedia {
@@ -162,6 +172,7 @@ impl PlayableMedia {
             url: url.into(),
             http_headers: Vec::new(),
             delivery: MediaDelivery::Direct,
+            container: MediaContainer::Unknown,
         }
     }
 
@@ -172,12 +183,28 @@ impl PlayableMedia {
     }
 
     #[must_use]
+    pub const fn with_container(mut self, container: MediaContainer) -> Self {
+        self.container = container;
+        self
+    }
+
+    #[must_use]
     pub fn with_http_headers(
         mut self,
         headers: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
         self.http_headers = headers.into_iter().collect();
         self
+    }
+}
+
+impl std::fmt::Debug for PlayableMedia {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PlayableMedia")
+            .field("delivery", &self.delivery)
+            .field("container", &self.container)
+            .finish_non_exhaustive()
     }
 }
 
