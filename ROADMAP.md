@@ -146,3 +146,7 @@ The initial runtime uses a directly owned `GatewayConnection` because Gloamwire'
 - [ ] Permission/intents setup guide.
 - [ ] Load tests across many idle and active guild players.
 - [ ] Release checklist and semantic versioning policy.
+
+## Native audio migration
+
+See [the phased native audio migration plan](docs/NATIVE_AUDIO.md). FFmpeg remains required until the native backend reaches playback parity.

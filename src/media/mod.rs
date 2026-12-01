@@ -4,7 +4,8 @@ mod strawcore;
 mod track;
 
 pub use decoder::{
-    DecodeError, EncodedOpusFrame, FfmpegDecodeOptions, FfmpegOpusDecoder, FfmpegOpusStream,
+    AudioDecoder, AudioStream, DecodeError, DecodeOptions, EncodedOpusFrame, FfmpegDecodeOptions,
+    FfmpegOpusDecoder, FfmpegOpusStream,
 };
 pub use resolver::{MAX_PLAYLIST_ITEMS, ResolveError, ResolveFuture, TrackResolver};
 pub use strawcore::StrawcoreResolver;

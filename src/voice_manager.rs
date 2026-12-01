@@ -17,7 +17,7 @@ use gloamwire::{
     },
 };
 use sonoryn::{
-    media::{EncodedOpusFrame, FfmpegDecodeOptions, FfmpegOpusDecoder, TrackResolver},
+    media::{AudioDecoder, DecodeOptions, EncodedOpusFrame, TrackResolver},
     player::{LoopMode, PlayerManager, QUEUE_CAPACITY_MESSAGE},
 };
 use tokio::{
@@ -67,7 +67,7 @@ struct VoiceWorkerServices {
     players: Arc<RwLock<PlayerManager>>,
     history: Arc<RwLock<HistoryManager>>,
     resolver: Arc<dyn TrackResolver>,
-    decoder: FfmpegOpusDecoder,
+    decoder: AudioDecoder,
     checkpoints: Checkpoints,
     resume: Option<VoiceCheckpoint>,
     ready: Arc<AtomicBool>,
@@ -112,7 +112,7 @@ pub(crate) struct VoiceManager {
     players: Arc<RwLock<PlayerManager>>,
     history: Arc<RwLock<HistoryManager>>,
     resolver: Arc<dyn TrackResolver>,
-    decoder: FfmpegOpusDecoder,
+    decoder: AudioDecoder,
     checkpoints: Checkpoints,
     next_id: u64,
 }
@@ -134,7 +134,7 @@ impl VoiceManager {
                 players,
                 history,
                 resolver,
-                decoder: FfmpegOpusDecoder::new().with_ipv4_only(
+                decoder: AudioDecoder::new().with_ipv4_only(
                     std::env::var("SONORYN_RESOLVER_IPV4_ONLY").as_deref() == Ok("1"),
                 ),
                 checkpoints,
@@ -661,7 +661,7 @@ impl ActivePlayback {
     fn spawn(
         track: sonoryn::media::Track,
         resolver: Arc<dyn TrackResolver>,
-        decoder: FfmpegOpusDecoder,
+        decoder: AudioDecoder,
         start_at: Duration,
         volume_percent: u8,
         paused: bool,
@@ -1373,7 +1373,7 @@ async fn start_next_playback(
     guild_id: GuildId,
     players: &Arc<RwLock<PlayerManager>>,
     resolver: &Arc<dyn TrackResolver>,
-    decoder: &FfmpegOpusDecoder,
+    decoder: &AudioDecoder,
     volume_percent: u8,
 ) -> Option<ActivePlayback> {
     let track = players.write().await.start_next(guild_id)?;
@@ -1394,7 +1394,7 @@ async fn recv_decoder_event(active: &mut Option<ActivePlayback>) -> Option<Decod
 async fn run_decoder(
     track: sonoryn::media::Track,
     resolver: Arc<dyn TrackResolver>,
-    decoder: FfmpegOpusDecoder,
+    decoder: AudioDecoder,
     events: mpsc::Sender<DecoderEvent>,
     start_at: Duration,
     volume_percent: u8,
@@ -1416,7 +1416,7 @@ async fn run_decoder(
         }
     };
 
-    let options = FfmpegDecodeOptions::new()
+    let options = DecodeOptions::new()
         .with_start_at(start_at)
         .with_volume_percent(volume_percent);
     let mut stream = match decoder.open_with_options(&media, options) {
