@@ -8,7 +8,7 @@ repository = "https://github.com/aliceblackrose/sonoryn"
 
 [features]
 # Experimental backend; FFmpeg stays the default during migration.
-native-audio = ["dep:symphonia", "dep:opus-pure", "dep:rubato"]
+native-audio = ["dep:symphonia", "dep:opus-pure", "dep:rubato", "dep:m3u8-rs"]
 
 [dependencies]
 gloam-commands = { git = "https://github.com/aliceblackrose/gloam-macro-commands", rev = "6298b08793768f65da6cdcd88fb9e7bf0a7cb77d", features = ["tracing"] }
@@ -31,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 symphonia = { version = "=0.5.5", default-features = false, features = ["mkv", "isomp4", "aac", "ogg", "wav", "pcm"], optional = true }
 opus-pure = { version = "=0.2.4", optional = true }
 rubato = { version = "=0.16.2", optional = true }
+m3u8-rs = { version = "=6.0.0", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

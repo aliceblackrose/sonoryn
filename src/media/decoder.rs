@@ -169,9 +169,6 @@ impl AudioDecoder {
         if self.native {
             #[cfg(feature = "native-audio")]
             {
-                if media.delivery == super::MediaDelivery::Hls {
-                    return Err(DecodeError::Native("HLS is not supported yet"));
-                }
                 return native::NativeStream::open(media, options, self.ipv4_only)
                     .map(|stream| AudioStream { backend: StreamBackend::Native(stream) });
             }

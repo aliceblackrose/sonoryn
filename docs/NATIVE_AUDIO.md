@@ -30,7 +30,7 @@ and set `SONORYN_AUDIO_BACKEND=native`. Initial implementation uses pinned
 Symphonia 0.5.5, opus-pure 0.2.4 and Rubato 0.16.2. These are API-reviewed,
 not conformance- or build-validated in the editing environment. Only strict
 HTTP 206 sources are accepted. Seek currently decodes and discards from the
-start, so long seeks may exceed the existing stall deadline. HLS fails explicitly.
+start, so long seeks may exceed the existing stall deadline.
 The backend retains a maximum of one extra encoded frame and 256 KiB range cache.
 Native audio work is bounded to 64 blocking workers; dropping the stream closes
 its channel and signals cancellation, but an in-flight HTTP request may finish
@@ -54,6 +54,13 @@ decoder still probes actual bytes. Ephemeral media Debug output is redacted.
       live Discord audio and measure CPU, memory and startup latency.
 
 ## Phase 4 — Segmented sources
+
+Experimental fMP4 HLS source added with bounded manifest/segment downloads,
+trusted relative/absolute URI resolution, one-level audio rendition selection,
+sequence tracking, and limited live refresh. Unsupported MPEG-TS, encrypted
+playlists, byte ranges, discontinuities, LL-HLS and live seeking fail explicitly.
+This path is not yet tested against real fMP4 streams or YouTube HLS. A single
+segment (up to 8 MiB) and the bounded manifest plan are buffered at a time.
 
 - [ ] Support HLS/manifest fallback, segment formats, live refresh,
       discontinuities, and bounded retries where supported by Strawcore.

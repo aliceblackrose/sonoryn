@@ -1,4 +1,5 @@
 //! Experimental in-process native audio decoder for direct media.
+mod hls;
 mod pcm;
 mod source;
 
@@ -23,7 +24,8 @@ use symphonia::core::{
 use tokio::sync::{Semaphore, mpsc};
 
 use super::{DecodeError, DecodeOptions, EncodedOpusFrame};
-use crate::media::PlayableMedia;
+use crate::media::{MediaDelivery, PlayableMedia};
+use hls::HlsSource;
 use pcm::{Message, Pcm};
 use source::HttpSource;
 
@@ -53,8 +55,22 @@ impl NativeStream {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let status = Arc::new(AtomicU16::new(0));
-            let result = HttpSource::open(&media, ipv4_only, worker_cancel.clone(), status.clone())
-                .and_then(|source| decode(Box::new(source), options, &sender, &worker_cancel));
+            let source: Result<Box<dyn MediaSource>, DecodeError> = match media.delivery {
+                MediaDelivery::Direct => HttpSource::open(
+                    &media,
+                    ipv4_only,
+                    worker_cancel.clone(),
+                    status.clone(),
+                ).map(|source| Box::new(source) as Box<dyn MediaSource>),
+                MediaDelivery::Hls => HlsSource::open(
+                    &media,
+                    ipv4_only,
+                    worker_cancel.clone(),
+                    status.clone(),
+                    options,
+                ).map(|source| Box::new(source) as Box<dyn MediaSource>),
+            };
+            let result = source.and_then(|source| decode(source, options, &sender, &worker_cancel));
             if !worker_cancel.load(Ordering::Relaxed) {
                 let code = status.load(Ordering::Relaxed);
                 let terminal = if code != 0 {
