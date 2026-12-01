@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use reqwest12::{
+use reqwest::{
     blocking::Client,
     header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE},
 };
@@ -22,7 +22,7 @@ const CHUNK: u64 = 256 * 1024;
 
 pub(super) struct HttpSource {
     client: Client,
-    url: reqwest12::Url,
+    url: reqwest::Url,
     headers: HeaderMap,
     cancel: Arc<AtomicBool>,
     status: Arc<AtomicU16>,
@@ -42,13 +42,13 @@ impl HttpSource {
         if !valid_media_url(&media.url) {
             return Err(DecodeError::Native("untrusted media URL"));
         }
-        let url = reqwest12::Url::parse(&media.url)
+        let url = reqwest::Url::parse(&media.url)
             .map_err(|_| DecodeError::Native("invalid media URL"))?;
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .no_gzip()
-            .redirect(reqwest12::redirect::Policy::custom(|attempt| {
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !valid_media_url(attempt.url().as_str()) {
                     attempt.stop()
                 } else {

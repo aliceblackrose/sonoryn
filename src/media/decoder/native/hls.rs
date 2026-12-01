@@ -13,7 +13,7 @@ use std::{
 };
 
 use m3u8_rs::{AlternativeMediaType, MasterPlaylist, MediaPlaylist, Playlist};
-use reqwest12::{
+use reqwest::{
     Url,
     blocking::Client,
     header::{ACCEPT_ENCODING, HeaderMap, HeaderName, HeaderValue, RANGE},
@@ -45,7 +45,7 @@ impl Fetcher {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(12))
             .no_gzip()
-            .redirect(reqwest12::redirect::Policy::custom(|attempt| {
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !valid_media_url(attempt.url().as_str()) {
                     attempt.stop()
                 } else {
@@ -358,7 +358,7 @@ impl MediaSource for HlsSource {
 
 #[cfg(test)]
 mod tests {
-    use reqwest12::Url;
+    use reqwest::Url;
 
     use super::{plan, trusted_join};
 

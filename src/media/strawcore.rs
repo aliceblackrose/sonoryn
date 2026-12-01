@@ -60,9 +60,9 @@ impl StrawcoreResolver {
             let _permit = permit;
             INITIALIZED
                 .get_or_init(|| {
-                    let mut builder = reqwest12::blocking::Client::builder()
+                    let mut builder = reqwest::blocking::Client::builder()
                         .timeout(HTTP_TIMEOUT)
-                        .redirect(reqwest12::redirect::Policy::limited(5))
+                        .redirect(reqwest::redirect::Policy::limited(5))
                         .gzip(true);
                     if ipv4_only {
                         builder = builder.local_address(IpAddr::from([0, 0, 0, 0]));
@@ -213,8 +213,8 @@ impl StrawcoreResolver {
         media: &PlayableMedia,
         direct: bool,
     ) -> Result<(), ResolveError> {
-        let mut builder = reqwest12::Client::builder()
-            .redirect(reqwest12::redirect::Policy::custom(|attempt| {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !valid_media_url(attempt.url().as_str()) {
                     attempt.stop()
                 } else {
