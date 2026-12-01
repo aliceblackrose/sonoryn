@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn local_wav_produces_discord_frames_without_ffmpeg() {
+    fn local_wav_produces_discord_frames() {
         for (rate, channels, samples) in [(48_000, 2, 1920), (44_100, 1, 1764)] {
             let (sender, mut receiver) = mpsc::channel(8);
             decode(

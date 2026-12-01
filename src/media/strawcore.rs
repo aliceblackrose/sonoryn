@@ -153,7 +153,6 @@ impl StrawcoreResolver {
         let Target::Video(id) = target(&track.locator, false)? else {
             return Err(ResolveError::InvalidMediaUrl);
         };
-        let prefer_native = matches!(super::AudioBackend::configured(), Ok(super::AudioBackend::Native));
         let (media, direct) = self
             .run(move || {
                 let info = stream_extractor::stream_info(&id)
@@ -166,20 +165,16 @@ impl StrawcoreResolver {
                     .iter()
                     .filter(|stream| !stream.is_descriptive && valid_media_url(&stream.url))
                     .max_by_key(|stream| {
-                        let priority = if prefer_native {
-                            match container_hint(&stream.url) {
-                                MediaContainer::Webm => 2,
-                                MediaContainer::Mp4 => 1,
-                                MediaContainer::Unknown => 0,
-                            }
-                        } else {
-                            0
+                        let priority = match container_hint(&stream.url) {
+                            MediaContainer::Webm => 2,
+                            MediaContainer::Mp4 => 1,
+                            MediaContainer::Unknown => 0,
                         };
                         (priority, stream.average_bitrate_kbps.unwrap_or_default())
                     })
                     .map(|stream| stream.url.as_str());
                 // A progressive muxed stream can carry audio when audio-only
-                // formats are absent; FFmpeg drops the video track.
+                // formats are absent; the decoder selects an audio track.
                 let muxed = info
                     .video_streams
                     .iter()

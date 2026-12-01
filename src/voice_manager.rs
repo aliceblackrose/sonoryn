@@ -655,7 +655,7 @@ struct ActivePlayback {
     speaking: bool,
     recovery_attempts: u8,
     sent_audio: bool,
-    live_volume: Option<LiveVolume>,
+    live_volume: LiveVolume,
 }
 
 impl ActivePlayback {
@@ -1056,32 +1056,8 @@ async fn run_voice_worker(
                     }
                     PlaybackAction::Volume { percent } => {
                         volume_percent = percent.min(100);
-                        if let Some(volume) = active
-                            .as_ref()
-                            .and_then(|playback| playback.live_volume.as_ref())
-                        {
-                            volume.set(volume_percent);
-                            PlaybackControlResult::Accepted
-                        } else if let Some(playback) = active.take() {
-                            let track = playback.track.clone();
-                            let position = playback.position;
-                            let paused = playback.paused;
-                            let speaking = playback.speaking;
-                            playback.cancel();
-                            if speaking
-                                && let Err(error) =
-                                    voice_commands.send(VoiceCommand::FinishSpeaking).await
-                            {
-                                break VoiceWorkerStopReason::VoiceFailed(error.to_string());
-                            }
-                            active = Some(ActivePlayback::spawn(
-                                track,
-                                resolver.clone(),
-                                decoder.clone(),
-                                position,
-                                volume_percent,
-                                paused,
-                            ));
+                        if let Some(playback) = active.as_ref() {
+                            playback.live_volume.set(volume_percent);
                             PlaybackControlResult::Accepted
                         } else {
                             PlaybackControlResult::NothingPlaying

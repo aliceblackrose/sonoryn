@@ -8,9 +8,6 @@ mod voice_manager;
 
 use std::{env, io};
 
-#[cfg(feature = "ffmpeg")]
-use std::process::Output;
-
 use gloam_commands::{DispatchOutcome, Framework, Registration};
 use gloamwire::{
     RestClient,
@@ -21,8 +18,6 @@ use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
-#[cfg(feature = "ffmpeg")]
-use tokio::process::Command;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -30,8 +25,6 @@ use crate::{commands::command_list, state::AppState, voice_manager::VoiceManager
 
 type MainResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const GATEWAY_CONTROL_CAPACITY: usize = 64;
-#[cfg(feature = "ffmpeg")]
-const TOOL_VERSION_LIMIT: usize = 160;
 
 #[tokio::main]
 async fn main() -> MainResult<()> {
@@ -41,7 +34,7 @@ async fn main() -> MainResult<()> {
     let token = env::var("DISCORD_TOKEN")
         .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "DISCORD_TOKEN is required"))?;
     let registration = registration_from_env()?;
-    verify_runtime_dependencies().await?;
+    info!("native Rust audio backend initialized");
 
     let rest = RestClient::new(&token)?;
     let gateway_bot = rest.get_gateway_bot().await?;
@@ -273,62 +266,6 @@ fn registration_from_env() -> MainResult<Registration> {
         Err(env::VarError::NotPresent) => Ok(Registration::Global),
         Err(error) => Err(Box::new(error)),
     }
-}
-
-async fn verify_runtime_dependencies() -> MainResult<()> {
-    use sonoryn::media::AudioBackend;
-
-    match AudioBackend::configured()? {
-        AudioBackend::Native => info!("experimental native audio backend selected"),
-        AudioBackend::Ffmpeg => {
-            #[cfg(feature = "ffmpeg")]
-            verify_runtime_dependency("ffmpeg", &["-version"]).await?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "ffmpeg")]
-async fn verify_runtime_dependency(binary: &str, args: &[&str]) -> MainResult<()> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        Command::new(binary).args(args).kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| io::Error::other(format!("startup check for `{binary}` timed out")))?
-    .map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("required runtime dependency `{binary}` is not available on PATH: {error}"),
-        )
-    })?;
-
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "runtime dependency `{binary}` failed its startup check with status {}",
-            output.status
-        ))
-        .into());
-    }
-
-    if let Some(version) = first_output_line(&output) {
-        info!(tool = binary, version = %version, "runtime dependency available");
-    } else {
-        info!(tool = binary, "runtime dependency available");
-    }
-    Ok(())
-}
-
-#[cfg(feature = "ffmpeg")]
-fn first_output_line(output: &Output) -> Option<String> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stdout
-        .lines()
-        .chain(stderr.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|line| line.chars().take(TOOL_VERSION_LIMIT).collect())
 }
 
 fn reap_command_tasks(tasks: &mut JoinSet<()>) {

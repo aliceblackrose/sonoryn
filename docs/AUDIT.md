@@ -6,12 +6,12 @@ Baseline: `dffcb19c020733545a78ca5bc17599e783502bdc` (premature-track-repeat pat
 
 | Severity | Subsystem | Finding / correction |
 |---|---|---|
-| High | Decoder | An Ogg stream truncated at a packet boundary could be treated as valid EOF. Require an EOS page and test the truncated case. |
+| High | Decoder | Truncated native media can appear to end normally at a demux boundary; retain premature-EOF recovery and add format-specific truncation fixtures. |
 | High | Playback | A decoder could wait indefinitely for a frame; bound reads to 30 seconds and route stalls through bounded playback recovery. |
 | High | Playback | A resumed decoder that emits no packets could appear complete because its stored seek offset is nonzero. Require actual transmitted audio for completion. |
 | High | Voice | Voice rendezvous had a timeout but the subsequent DAVE session connection lacked an application-level deadline. Bound that phase too. |
 | Medium | Decoder | Automatic reconnect of a non-seekable HTTP stream can restart content at an unknown offset. Leave recovery of interrupted known-duration media to the worker. |
-| Medium | Decoder | Remote manifests could reference additional FFmpeg protocol handlers. Restrict remote input protocols to HTTP(S), TCP/TLS, crypto and HTTP proxy; not a network sandbox. |
+| Medium | Decoder | Remote manifests may reference untrusted hosts. Validate HTTPS media and segment URLs, bound redirects and response sizes, and reject unsupported playlist features. |
 | Medium | Media resolver | Out-of-range finite duration metadata could panic. Use checked conversion and reject blank titles. |
 | Medium | Resolver | Native YouTube resolution validates source URLs and uses typed requests rather than command-line arguments. |
 | Medium | Commands | Worker-dependent queue and playback commands could exceed the initial interaction deadline. Defer replies before waiting. |

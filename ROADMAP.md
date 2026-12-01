@@ -149,4 +149,4 @@ The initial runtime uses a directly owned `GatewayConnection` because Gloamwire'
 
 ## Native audio migration
 
-See [the phased native audio migration plan](docs/NATIVE_AUDIO.md). FFmpeg remains required until the native backend reaches playback parity.
+See [the phased native audio migration plan](docs/NATIVE_AUDIO.md). The native pipeline is the sole audio implementation; remaining work covers playback reliability and format coverage.

@@ -8,6 +8,7 @@ APP_DIR="$HOME/.local/lib/sonoryn"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sonoryn"
 CONFIG_FILE="$CONFIG_DIR/.env"
 SKIP_DEPS=0
+BRANCH=${SONORYN_REF:-main}
 
 log() { printf '\n[sonoryn] %s\n' "$*"; }
 die() { printf '[sonoryn] Error: %s\n' "$*" >&2; exit 1; }
@@ -15,6 +16,7 @@ has() { command -v "$1" >/dev/null 2>&1; }
 usage() {
     printf 'Usage: bash install.sh [--skip-deps]\n'
     printf '  --skip-deps  Use already-installed system dependencies.\n'
+    printf '  SONORYN_REF  Override source branch (default: main).\n'
 }
 
 case "${1:-}" in
@@ -36,28 +38,21 @@ if (( ! SKIP_DEPS )); then
     if has apt-get; then
         sudo apt-get update
         sudo apt-get install -y git curl ca-certificates build-essential \
-            pkg-config cmake libssl-dev ffmpeg
+            pkg-config cmake libssl-dev
     elif has dnf; then
         sudo dnf install -y git curl ca-certificates gcc gcc-c++ make \
-            pkgconf-pkg-config cmake openssl-devel ffmpeg-free
+            pkgconf-pkg-config cmake openssl-devel
     elif has pacman; then
         sudo pacman -S --needed base-devel git curl ca-certificates \
-            pkgconf cmake openssl ffmpeg
+            pkgconf cmake openssl
     else
-        die 'Unsupported package manager. Install git, curl, a C/C++ toolchain, pkg-config, cmake, OpenSSL headers, and FFmpeg with libopus; then rerun with --skip-deps.'
+        die 'Unsupported package manager. Install git, curl, a C/C++ toolchain, pkg-config, cmake and OpenSSL headers; then rerun with --skip-deps.'
     fi
 fi
 
-for tool in git curl cc c++ pkg-config ffmpeg install; do
+for tool in git curl cc c++ pkg-config cmake install; do
     has "$tool" || die "Missing dependency: $tool"
 done
-
-log 'Checking audio runtime dependencies...'
-ffmpeg -version >/dev/null
-encoders=$(ffmpeg -hide_banner -encoders 2>&1)
-if ! grep -Eq '[[:space:]]libopus[[:space:]]' <<< "$encoders"; then
-    die 'FFmpeg lacks the libopus encoder. Install a build with libopus and rerun with --skip-deps.'
-fi
 
 work_dir=$(mktemp -d)
 trap 'rm -rf -- "$work_dir"' EXIT
@@ -73,7 +68,7 @@ export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 has rustup || die 'Rustup was not found after installation.'
 
 log 'Downloading Sonoryn source...'
-git clone --depth 1 "$REPO" "$work_dir/source"
+git clone --depth 1 --branch "$BRANCH" "$REPO" "$work_dir/source"
 cd "$work_dir/source"
 
 # Read the repository's pinned numeric Rust release rather than overriding it.

@@ -8,7 +8,7 @@ The project is intentionally protocol-first. Sonoryn does not introduce a second
 
 **Working-prototype stage.**
 
-The prototype owns the Discord Gateway loop, joins normal voice channels through Gloamwire's DAVE voice session, resolves YouTube URLs/free-text searches with Strawcore, transcodes media to 48 kHz stereo 20 ms Opus frames with FFmpeg, and sends those frames through Gloamwire's DAVE → RTP → transport-encryption path. Connected guild voice workers automatically disconnect after five minutes with no active track and an empty queue; paused playback remains active and is not considered idle.
+The prototype owns the Discord Gateway loop, joins normal voice channels through Gloamwire's DAVE voice session, resolves YouTube URLs/free-text searches with Strawcore, transcodes media to 48 kHz stereo 20 ms Opus frames using an in-process Rust audio pipeline, and sends those frames through Gloamwire's DAVE → RTP → transport-encryption path. Connected guild voice workers automatically disconnect after five minutes with no active track and an empty queue; paused playback remains active and is not considered idle.
 
 Implemented prototype commands:
 
@@ -22,7 +22,7 @@ Implemented prototype commands:
 - `/nowplaying` — open the interactive player for the active track.
 - `/player` — open the private, button-driven music dashboard.
 - `/join` and `/leave` — explicitly manage the guild voice session.
-- `/health` — report the native resolver and check FFmpeg.
+- `/health` — report the native resolver and audio pipeline.
 - `/ping` and `/voice` — basic Gateway/voice-state diagnostics.
 
 Queue-mutating commands use the same authoritative same-voice-channel check as playback controls. Their positions refer only to the queued entries shown under `Queue:`; the current track is not position 1.
@@ -66,24 +66,24 @@ The interactive UI uses Gloamwire's message-button API from [PR #47](https://git
     │
     └─ Voice worker
            ├─ Strawcore direct-media refresh
-           ├─ bounded FFmpeg decoder task
+           ├─ bounded native decoder task
            ├─ 48 kHz stereo / 20 ms Opus
            ├─ VoiceFramePacer
            └─ Gloamwire DaveVoiceSession
                   └─ DAVE → RTP → transport AEAD → Discord UDP
 ```
 
-The decoder task communicates with the voice worker through a two-frame bounded channel. This keeps FFmpeg backpressured while the voice worker continues polling Voice Gateway heartbeats and DAVE events.
+The decoder task communicates with the voice worker through a two-frame bounded channel. This keeps the decoder backpressured while the voice worker continues polling Voice Gateway heartbeats and DAVE events.
 
 ## Requirements
 
 Install:
 
 - Rust 1.98 (the included `rust-toolchain.toml` selects it);
-- FFmpeg with `libopus` support available as `ffmpeg` on `PATH` for the default backend;
+- a C/C++ toolchain, CMake, pkg-config, and OpenSSL 3 development headers for the DAVE adapter;
 - a Discord application/bot with access to the target guild and permission to connect/speak in the target voice channel.
 
-The default FFmpeg backend performs a startup preflight for `ffmpeg -version`. Strawcore is linked into the application; no separate media extractor executable is required. Native resolution supports YouTube watch, short, live and YouTube Music watch URLs, as well as free-text search. Non-YouTube sources are currently unsupported.
+Strawcore is linked into the application; no separate media extractor executable is required. Native resolution supports YouTube watch, short, live and YouTube Music watch URLs, as well as free-text search. Non-YouTube sources are currently unsupported.
 
 Configure:
 
@@ -95,20 +95,13 @@ RUST_LOG=sonoryn=info,gloamwire=info,gloam_commands=info
 
 `SONORYN_DEV_GUILD_ID` makes slash-command registration guild-scoped so changes appear quickly. Without it, Sonoryn registers commands globally.
 
-## Experimental native audio
+## Native audio
 
-The native Rust audio implementation is experimental and does not yet have full
-FFmpeg playback parity. To compile without the FFmpeg backend or its executable
-preflight:
+Sonoryn uses Symphonia, opus-pure, Rubato and m3u8-rs for all audio processing. No external audio transcoder or encoder is required. Volume is applied in-process before encoding without restarting playback. All builds use this same implementation; the empty `native-audio` feature is retained only for older build commands.
 
-```bash
-cargo run --no-default-features --features native-audio
-```
+Direct sources require validated HTTP range responses. Segmented playback currently supports a limited subset of unencrypted fragmented MP4 HLS. Seeking, live playback and codec compatibility still need broader validation; see [native audio migration](docs/NATIVE_AUDIO.md).
 
-To compile both backends for comparison, run
-`SONORYN_AUDIO_BACKEND=native cargo run --features native-audio`. The default
-build and install/update scripts still use FFmpeg until the native backend is
-validated. See [native audio migration](docs/NATIVE_AUDIO.md) for limitations.
+The Linux installer and updater build the native implementation with ordinary Cargo commands. To test a development branch, set `SONORYN_REF` to its name when invoking the corresponding script.
 
 ## Run the prototype
 
@@ -160,7 +153,7 @@ This migration is experimental pending native dependency review, CI, and live Di
 
 ### Resolver network configuration
 
-By default, the HTTP resolver uses the system's normal address-family selection. If your hosting provider has broken or incorrectly geolocated IPv6 connectivity, set `SONORYN_RESOLVER_IPV4_ONLY=1` in the existing Sonoryn environment file and restart. This restricts Strawcore's HTTP client and FFmpeg HTTP input connections to IPv4; it does not alter host networking or Discord transport. The FFmpeg build must support the TCP protocol's `local_addr` option (`ffmpeg -h protocol=tcp`). Contact your provider about incorrect IP geolocation. This setting does not guarantee media availability.
+By default, the HTTP resolver uses the system's normal address-family selection. If your hosting provider has broken or incorrectly geolocated IPv6 connectivity, set `SONORYN_RESOLVER_IPV4_ONLY=1` in the existing Sonoryn environment file and restart. This restricts Strawcore's HTTP client and native audio input connections to IPv4; it does not alter host networking or Discord transport. Contact your provider about incorrect IP geolocation. This setting does not guarantee media availability.
 
 ### Runtime capacity limits
 
