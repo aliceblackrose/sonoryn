@@ -7,6 +7,7 @@ APP_DIR="$HOME/.local/lib/sonoryn"
 BINARY="$APP_DIR/sonoryn"
 SERVICE=sonoryn.service
 RESTART=1
+BRANCH=${SONORYN_REF:-main}
 
 log() { printf '\n[sonoryn] %s\n' "$*"; }
 die() { printf '[sonoryn] Error: %s\n' "$*" >&2; exit 1; }
@@ -17,6 +18,7 @@ case "${1:-}" in
     --help|-h)
         printf 'Usage: bash update.sh [--no-restart]\n'
         printf '  --no-restart  Update the binary without restarting the service.\n'
+        printf '  SONORYN_REF   Override source branch (default: main).\n'
         exit 0 ;;
     *) die 'Unknown option. Use --help.' ;;
 esac
@@ -25,7 +27,7 @@ esac
 (( EUID != 0 )) || die 'Run as the same normal user who installed Sonoryn, not sudo.'
 [[ -x "$BINARY" && -x "$HOME/.local/bin/sonoryn" ]] || die 'Install Sonoryn with install.sh first.'
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.local/bin:$PATH"
-for tool in git rustup install flock cc c++ pkg-config ffmpeg; do
+for tool in git rustup install flock cc c++ pkg-config cmake; do
     command -v "$tool" >/dev/null || die "Missing dependency: $tool. Rerun install.sh."
 done
 
@@ -39,13 +41,8 @@ cleanup() { rm -rf -- "$work_dir"; rm -f -- "$staged" "$backup_stage"; }
 trap cleanup EXIT
 trap 'printf "[sonoryn] Update failed at line %s.\n" "$LINENO" >&2' ERR
 
-log 'Checking runtime dependencies...'
-ffmpeg -version >/dev/null
-encoders=$(ffmpeg -hide_banner -encoders 2>&1)
-grep -Eq '[[:space:]]libopus[[:space:]]' <<< "$encoders" || die 'FFmpeg lacks libopus encoding support.'
-
-log 'Fetching the latest main branch...'
-git clone --depth 1 --branch main "$REPO" "$work_dir/source"
+log "Fetching branch: $BRANCH"
+git clone --depth 1 --branch "$BRANCH" "$REPO" "$work_dir/source"
 cd "$work_dir/source"
 revision=$(git rev-parse HEAD)
 channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' rust-toolchain.toml)

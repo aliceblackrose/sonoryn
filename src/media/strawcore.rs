@@ -15,8 +15,8 @@ use strawcore_core::{
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
-    MAX_PLAYLIST_ITEMS, PlayableMedia, ResolveError, ResolveFuture, ResolvedTrack, Track,
-    TrackMetadata, TrackRequest, TrackResolver, TrackSource,
+    MAX_PLAYLIST_ITEMS, MediaContainer, MediaDelivery, PlayableMedia, ResolveError, ResolveFuture,
+    ResolvedTrack, Track, TrackMetadata, TrackRequest, TrackResolver, TrackSource,
 };
 
 const BACKEND: &str = "strawcore";
@@ -60,9 +60,9 @@ impl StrawcoreResolver {
             let _permit = permit;
             INITIALIZED
                 .get_or_init(|| {
-                    let mut builder = reqwest12::blocking::Client::builder()
+                    let mut builder = reqwest::blocking::Client::builder()
                         .timeout(HTTP_TIMEOUT)
-                        .redirect(reqwest12::redirect::Policy::limited(5))
+                        .redirect(reqwest::redirect::Policy::limited(5))
                         .gzip(true);
                     if ipv4_only {
                         builder = builder.local_address(IpAddr::from([0, 0, 0, 0]));
@@ -164,10 +164,17 @@ impl StrawcoreResolver {
                     .audio_streams
                     .iter()
                     .filter(|stream| !stream.is_descriptive && valid_media_url(&stream.url))
-                    .max_by_key(|stream| stream.average_bitrate_kbps.unwrap_or_default())
+                    .max_by_key(|stream| {
+                        let priority = match container_hint(&stream.url) {
+                            MediaContainer::Webm => 2,
+                            MediaContainer::Mp4 => 1,
+                            MediaContainer::Unknown => 0,
+                        };
+                        (priority, stream.average_bitrate_kbps.unwrap_or_default())
+                    })
                     .map(|stream| stream.url.as_str());
                 // A progressive muxed stream can carry audio when audio-only
-                // formats are absent; FFmpeg drops the video track.
+                // formats are absent; the decoder selects an audio track.
                 let muxed = info
                     .video_streams
                     .iter()
@@ -182,7 +189,17 @@ impl StrawcoreResolver {
                             .filter(|url| valid_media_url(url))
                     })
                     .ok_or(ResolveError::InvalidMediaUrl)?;
-                Ok((PlayableMedia::new(url), direct.is_some()))
+                let delivery = if direct.is_some() {
+                    MediaDelivery::Direct
+                } else {
+                    MediaDelivery::Hls
+                };
+                Ok((
+                    PlayableMedia::new(url)
+                        .with_delivery(delivery)
+                        .with_container(container_hint(url)),
+                    direct.is_some(),
+                ))
             })
             .await?;
         self.check_media_access(&media, direct).await?;
@@ -196,8 +213,8 @@ impl StrawcoreResolver {
         media: &PlayableMedia,
         direct: bool,
     ) -> Result<(), ResolveError> {
-        let mut builder = reqwest12::Client::builder()
-            .redirect(reqwest12::redirect::Policy::custom(|attempt| {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 || !valid_media_url(attempt.url().as_str()) {
                     attempt.stop()
                 } else {
@@ -411,7 +428,23 @@ fn target(input: &str, prefer_playlist: bool) -> Result<Target, ResolveError> {
         .ok_or(ResolveError::UnsupportedSource)
 }
 
-fn valid_media_url(url: &str) -> bool {
+fn container_hint(url: &str) -> MediaContainer {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return MediaContainer::Unknown;
+    };
+    match url
+        .query_pairs()
+        .find(|(key, _)| key == "mime")
+        .as_ref()
+        .map(|(_, value)| value.as_ref())
+    {
+        Some("audio/webm" | "video/webm") => MediaContainer::Webm,
+        Some("audio/mp4" | "video/mp4") => MediaContainer::Mp4,
+        _ => MediaContainer::Unknown,
+    }
+}
+
+pub(super) fn valid_media_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "https"
             && url.username().is_empty()

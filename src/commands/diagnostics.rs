@@ -1,14 +1,9 @@
-use std::{process::Output, time::Duration};
-
 use gloam_commands::prelude::*;
 use gloamwire::model::UserId;
-use tokio::process::Command;
 
 use super::ui::{self, ReplyUi};
 
 use crate::state::AppState;
-
-const TOOL_VERSION_LIMIT: usize = 120;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
     commands![ping, health, voice, help]
@@ -25,13 +20,11 @@ pub(crate) async fn ping(ctx: Context<AppState>) -> Result<()> {
 pub(crate) async fn health(ctx: Context<AppState>) -> Result<()> {
     ctx.defer_ephemeral().await?;
 
-    let ffmpeg = tool_health("ffmpeg", &["-version"]).await;
-
     let mut embed = ui::notice("System health", "Runtime dependency check");
     embed.fields = vec![
         ui::field("Gateway", "Online"),
         ui::field("Resolver", "Strawcore 0.1 (upstream not probed)"),
-        ui::field("FFmpeg", ffmpeg),
+        ui::field("Audio backend", "Native Rust (media not probed)"),
     ];
     ctx.reply_ephemeral_embed(embed).await?;
     Ok(())
@@ -102,52 +95,6 @@ pub(crate) async fn help(ctx: Context<AppState>) -> Result<()> {
     ];
     ctx.reply_ephemeral_embed(embed).await?;
     Ok(())
-}
-
-async fn tool_health(binary: &str, args: &[&str]) -> String {
-    let output = match tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(binary).args(args).kill_on_drop(true).output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => return format!("unavailable ({})", compact(&error.to_string())),
-        Err(_) => return "unavailable (timed out)".to_owned(),
-    };
-
-    if !output.status.success() {
-        return format!("failed ({})", output.status);
-    }
-
-    first_output_line(&output).map_or_else(
-        || "available".to_owned(),
-        |version| format!("available — `{}`", escape_inline_code(&version)),
-    )
-}
-
-fn first_output_line(output: &Output) -> Option<String> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stdout
-        .lines()
-        .chain(stderr.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(compact)
-}
-
-fn compact(value: &str) -> String {
-    let mut chars = value.chars();
-    let mut compacted: String = chars.by_ref().take(TOOL_VERSION_LIMIT).collect();
-    if chars.next().is_some() {
-        compacted.push('…');
-    }
-    compacted
-}
-
-fn escape_inline_code(value: &str) -> String {
-    value.replace('`', "ˋ").replace('@', "＠")
 }
 
 fn invoking_user_id(interaction: &gloamwire::model::Interaction) -> Option<UserId> {
