@@ -17,7 +17,7 @@ use gloamwire::{
     },
 };
 use sonoryn::{
-    media::{AudioDecoder, DecodeOptions, EncodedOpusFrame, TrackResolver},
+    media::{AudioDecoder, DecodeOptions, EncodedOpusFrame, LiveVolume, TrackResolver},
     player::{LoopMode, PlayerManager, QUEUE_CAPACITY_MESSAGE},
 };
 use tokio::{
@@ -655,6 +655,7 @@ struct ActivePlayback {
     speaking: bool,
     recovery_attempts: u8,
     sent_audio: bool,
+    live_volume: Option<LiveVolume>,
 }
 
 impl ActivePlayback {
@@ -667,6 +668,7 @@ impl ActivePlayback {
         paused: bool,
     ) -> Self {
         let track_id = track.id;
+        let (decoder, live_volume) = decoder.with_live_volume(volume_percent);
         let (events, receiver) = mpsc::channel(DECODER_FRAME_CAPACITY);
         let task = tokio::spawn(run_decoder(
             track.clone(),
@@ -687,6 +689,7 @@ impl ActivePlayback {
             speaking: false,
             recovery_attempts: 0,
             sent_audio: false,
+            live_volume,
         }
     }
 
@@ -1053,7 +1056,13 @@ async fn run_voice_worker(
                     }
                     PlaybackAction::Volume { percent } => {
                         volume_percent = percent.min(100);
-                        if let Some(playback) = active.take() {
+                        if let Some(volume) = active
+                            .as_ref()
+                            .and_then(|playback| playback.live_volume.as_ref())
+                        {
+                            volume.set(volume_percent);
+                            PlaybackControlResult::Accepted
+                        } else if let Some(playback) = active.take() {
                             let track = playback.track.clone();
                             let position = playback.position;
                             let paused = playback.paused;

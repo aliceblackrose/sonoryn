@@ -23,7 +23,7 @@ use symphonia::core::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
-use super::{DecodeError, DecodeOptions, EncodedOpusFrame};
+use super::{DecodeError, DecodeOptions, EncodedOpusFrame, LiveVolume};
 use crate::media::{MediaDelivery, PlayableMedia};
 use hls::HlsSource;
 use pcm::{Message, Pcm};
@@ -43,6 +43,7 @@ impl NativeStream {
         media: &PlayableMedia,
         options: DecodeOptions,
         ipv4_only: bool,
+        volume: LiveVolume,
     ) -> Result<Self, DecodeError> {
         let permit = WORKERS.try_acquire()
             .map_err(|_| DecodeError::Native("native decoder capacity reached"))?;
@@ -70,7 +71,9 @@ impl NativeStream {
                     options,
                 ).map(|source| Box::new(source) as Box<dyn MediaSource>),
             };
-            let result = source.and_then(|source| decode(source, options, &sender, &worker_cancel));
+            let result = source.and_then(|source| {
+                decode(source, options, &sender, &worker_cancel, &volume)
+            });
             if !worker_cancel.load(Ordering::Relaxed) {
                 let code = status.load(Ordering::Relaxed);
                 let terminal = if code != 0 {
@@ -123,6 +126,7 @@ fn decode(
     options: DecodeOptions,
     sender: &mpsc::Sender<Message>,
     cancel: &AtomicBool,
+    volume: &LiveVolume,
 ) -> Result<(), DecodeError> {
     let stream = MediaSourceStream::new(source, Default::default());
     let mut format = symphonia::default::get_probe()
@@ -160,7 +164,7 @@ fn decode(
             .map_err(|_| DecodeError::Native("audio decoder initialization failed"))?);
         params.sample_rate.ok_or(DecodeError::Native("missing sample rate"))?
     };
-    let mut pcm = Pcm::new(rate, options, sender, cancel)?;
+    let mut pcm = Pcm::new(rate, options, sender, cancel, volume)?;
     let mut opus_pcm = vec![0.0; 5760 * 2];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -226,7 +230,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{decode, opus_header};
-    use crate::media::DecodeOptions;
+    use crate::media::{DecodeOptions, LiveVolume};
 
     fn wav(rate: u32, channels: u16, frames: usize) -> Vec<u8> {
         let data_size = (frames * usize::from(channels) * 2) as u32;
@@ -256,6 +260,7 @@ mod tests {
                 DecodeOptions::default(),
                 &sender,
                 &AtomicBool::new(false),
+                &LiveVolume::new(100),
             )
             .expect("decode WAV");
             let mut count = 0;
@@ -279,6 +284,7 @@ mod tests {
                 .with_volume_percent(0),
             &sender,
             &AtomicBool::new(false),
+                &LiveVolume::new(0),
         )
         .expect("decode and seek");
         assert!(receiver.try_recv().unwrap().unwrap().is_some());
@@ -294,6 +300,7 @@ mod tests {
                 DecodeOptions::default(),
                 &sender,
                 &AtomicBool::new(true),
+                &LiveVolume::new(100),
             )
             .is_err()
         );

@@ -9,7 +9,14 @@ mod ffmpeg;
 #[cfg(feature = "native-audio")]
 mod native;
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 #[cfg(feature = "ffmpeg")]
 use std::process::ExitStatus;
@@ -139,6 +146,26 @@ impl DecodeOptions {
     }
 }
 
+/// Per-playback gain control shared with the native PCM worker.
+#[derive(Debug, Clone)]
+pub struct LiveVolume(Arc<AtomicU8>);
+
+impl LiveVolume {
+    #[must_use]
+    pub fn new(percent: u8) -> Self {
+        Self(Arc::new(AtomicU8::new(percent.min(100))))
+    }
+
+    pub fn set(&self, percent: u8) {
+        self.0.store(percent.min(100), Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn percent(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// Compatibility name for the existing FFmpeg-specific API.
 #[cfg(feature = "ffmpeg")]
 pub type FfmpegDecodeOptions = DecodeOptions;
@@ -188,6 +215,8 @@ pub struct AudioDecoder {
     ffmpeg: FfmpegOpusDecoder,
     #[cfg(feature = "native-audio")]
     ipv4_only: bool,
+    #[cfg(feature = "native-audio")]
+    live_volume: Option<LiveVolume>,
 }
 
 impl Default for AudioDecoder {
@@ -205,6 +234,8 @@ impl AudioDecoder {
             ffmpeg: FfmpegOpusDecoder::new(),
             #[cfg(feature = "native-audio")]
             ipv4_only: false,
+            #[cfg(feature = "native-audio")]
+            live_volume: None,
         }
     }
 
@@ -219,6 +250,26 @@ impl AudioDecoder {
             self.ipv4_only = ipv4_only;
         }
         self
+    }
+
+    /// Bind a fresh live gain control to one native playback, if supported.
+    /// FFmpeg keeps its existing restart-based volume control.
+    #[must_use]
+    pub fn with_live_volume(self, percent: u8) -> (Self, Option<LiveVolume>) {
+        #[cfg(feature = "native-audio")]
+        if self.selected == Some(AudioBackend::Native) {
+            let volume = LiveVolume::new(percent);
+            return (
+                Self {
+                    live_volume: Some(volume.clone()),
+                    ..self
+                },
+                Some(volume),
+            );
+        }
+        #[cfg(not(feature = "native-audio"))]
+        let _ = percent;
+        (self, None)
     }
 
     pub fn open(&self, media: &PlayableMedia) -> Result<AudioStream, DecodeError> {
@@ -239,10 +290,17 @@ impl AudioDecoder {
                     backend: StreamBackend::Ffmpeg(stream),
                 }),
             #[cfg(feature = "native-audio")]
-            Some(AudioBackend::Native) => native::NativeStream::open(media, options, self.ipv4_only)
-                .map(|stream| AudioStream {
-                    backend: StreamBackend::Native(stream),
-                }),
+            Some(AudioBackend::Native) => native::NativeStream::open(
+                media,
+                options,
+                self.ipv4_only,
+                self.live_volume
+                    .clone()
+                    .unwrap_or_else(|| LiveVolume::new(options.volume_percent())),
+            )
+            .map(|stream| AudioStream {
+                backend: StreamBackend::Native(stream),
+            }),
             _ => Err(DecodeError::Configuration("selected backend is unavailable")),
         }
     }
@@ -289,7 +347,7 @@ impl AudioStream {
 mod tests {
     use std::time::Duration;
 
-    use super::{AudioDecoder, AudioStream, DecodeOptions};
+    use super::{AudioDecoder, AudioStream, DecodeOptions, LiveVolume};
 
     #[test]
     fn decode_options_default_to_full_volume_at_start() {
@@ -306,6 +364,18 @@ mod tests {
             .with_volume_percent(0);
         assert_eq!(options.start_at(), position);
         assert_eq!(options.volume_percent(), 0);
+    }
+
+    #[test]
+    fn live_volume_is_shared_clamped_and_isolated_per_playback() {
+        let first = LiveVolume::new(80);
+        let worker = first.clone();
+        let second = LiveVolume::new(50);
+        first.set(0);
+        assert_eq!(worker.percent(), 0);
+        worker.set(200);
+        assert_eq!(first.percent(), 100);
+        assert_eq!(second.percent(), 50);
     }
 
     #[test]

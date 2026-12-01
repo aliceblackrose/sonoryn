@@ -90,3 +90,11 @@ media URLs and request headers must not be persisted or emitted in logs.
 Dropping a native stream must cancel its worker cooperatively: aborting a
 Tokio blocking task alone is insufficient. Tests must use authorized media
 or local fixtures; the migration must not weaken source access controls.
+
+### Native live volume control
+
+Native playback uses a per-playback shared atomic gain, sampled once per Opus
+packet immediately before encoding. Changing volume does not cancel the worker,
+refresh media URLs, seek from the beginning, reset the pacer or finish speaking.
+Already buffered packets retain their old gain. FFmpeg retains restart-based
+volume handling. Live validation of volume, mute, and restore remains required.

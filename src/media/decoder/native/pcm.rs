@@ -6,7 +6,7 @@ use opus_pure::{Application, OpusEncoder};
 use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction};
 use tokio::sync::mpsc;
 
-use super::super::{DecodeError, DecodeOptions, EncodedOpusFrame};
+use super::super::{DecodeError, DecodeOptions, EncodedOpusFrame, LiveVolume};
 
 const RATE: u32 = 48_000;
 const CHUNK: usize = 1024;
@@ -22,7 +22,7 @@ pub(super) struct Pcm<'a> {
     output_frames: u64,
     delay: usize,
     skip: u64,
-    gain: f32,
+    volume: &'a LiveVolume,
     frame: Vec<f32>,
     sender: &'a mpsc::Sender<Message>,
     cancel: &'a AtomicBool,
@@ -34,6 +34,7 @@ impl<'a> Pcm<'a> {
         options: DecodeOptions,
         sender: &'a mpsc::Sender<Message>,
         cancel: &'a AtomicBool,
+        volume: &'a LiveVolume,
     ) -> Result<Self, DecodeError> {
         if !(8_000..=192_000).contains(&rate) {
             return Err(DecodeError::Native("unsupported PCM sample rate"));
@@ -73,7 +74,7 @@ impl<'a> Pcm<'a> {
             output_frames: 0,
             delay,
             skip,
-            gain: f32::from(options.volume_percent()) / 100.0,
+            volume,
             frame: Vec::with_capacity(FRAME * 2),
             sender,
             cancel,
@@ -135,7 +136,7 @@ impl<'a> Pcm<'a> {
         }
         for sample in [left, right] {
             let sample = if sample.is_finite() { sample } else { 0.0 };
-            self.frame.push((sample * self.gain).clamp(-1.0, 1.0));
+            self.frame.push(sample);
         }
         if self.frame.len() == FRAME * 2 {
             self.emit()?;
@@ -144,6 +145,9 @@ impl<'a> Pcm<'a> {
     }
 
     fn emit(&mut self) -> Result<(), DecodeError> {
+        // Read the current gain once per packet, as late as possible before
+        // encoding. Already queued packets drain at the previous gain.
+        apply_volume(&mut self.frame, self.volume);
         let mut packet = vec![0; 4000];
         let len = self.encoder.encode(&self.frame, FRAME, &mut packet)
             .map_err(|_| DecodeError::Native("Opus encoding failed"))?;
@@ -176,5 +180,40 @@ impl<'a> Pcm<'a> {
             self.emit()?;
         }
         Ok(())
+    }
+}
+
+fn apply_volume(samples: &mut [f32], volume: &LiveVolume) {
+    let gain = f32::from(volume.percent()) / 100.0;
+    for sample in samples {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveVolume, apply_volume};
+
+    #[test]
+    fn consecutive_packets_use_updated_gain_including_mute() {
+        let volume = LiveVolume::new(100);
+        let mut first = [0.5, -0.5];
+        apply_volume(&mut first, &volume);
+        assert_eq!(first, [0.5, -0.5]);
+
+        volume.set(50);
+        let mut second = [0.5, -0.5];
+        apply_volume(&mut second, &volume);
+        assert_eq!(second, [0.25, -0.25]);
+
+        volume.set(0);
+        let mut muted = [0.5, -0.5];
+        apply_volume(&mut muted, &volume);
+        assert_eq!(muted, [0.0, 0.0]);
+
+        volume.set(100);
+        let mut restored = [0.5, -0.5];
+        apply_volume(&mut restored, &volume);
+        assert_eq!(restored, first);
     }
 }

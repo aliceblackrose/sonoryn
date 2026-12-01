@@ -3,7 +3,10 @@ mod resolver;
 mod strawcore;
 mod track;
 
-pub use decoder::{AudioBackend, AudioDecoder, AudioStream, DecodeError, DecodeOptions, EncodedOpusFrame};
+pub use decoder::{
+    AudioBackend, AudioDecoder, AudioStream, DecodeError, DecodeOptions, EncodedOpusFrame,
+    LiveVolume,
+};
 #[cfg(feature = "ffmpeg")]
 pub use decoder::{FfmpegDecodeOptions, FfmpegOpusDecoder, FfmpegOpusStream};
 pub use resolver::{MAX_PLAYLIST_ITEMS, ResolveError, ResolveFuture, TrackResolver};
