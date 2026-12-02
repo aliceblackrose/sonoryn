@@ -21,7 +21,7 @@ use sonoryn::{
     player::{LoopMode, PlayerManager, QUEUE_CAPACITY_MESSAGE},
 };
 use tokio::{
-    sync::{RwLock, mpsc, oneshot},
+    sync::{RwLock, Semaphore, SemaphorePermit, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
     time::{Instant, sleep, sleep_until},
 };
@@ -46,6 +46,10 @@ const DECODER_FRAME_CAPACITY: usize = 2;
 const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 const MAX_DECODER_RECOVERY_ATTEMPTS: u8 = 2;
 const DECODER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+// Prepare at most one upcoming track per guild and four across the process.
+const LOOKAHEAD_WINDOW: Duration = Duration::from_secs(25);
+const LOOKAHEAD_INTERVAL: Duration = Duration::from_secs(1);
+static LOOKAHEAD_SLOTS: Semaphore = Semaphore::const_new(4);
 
 struct PendingJoin {
     request_id: u64,
@@ -656,6 +660,7 @@ struct ActivePlayback {
     recovery_attempts: u8,
     sent_audio: bool,
     live_volume: LiveVolume,
+    first_frame: Option<EncodedOpusFrame>,
 }
 
 impl ActivePlayback {
@@ -690,6 +695,7 @@ impl ActivePlayback {
             recovery_attempts: 0,
             sent_audio: false,
             live_volume,
+            first_frame: None,
         }
     }
 
@@ -717,6 +723,88 @@ enum DecoderEvent {
     Frame(EncodedOpusFrame),
     Finished,
     Failed(PlaybackFailure),
+}
+
+// The candidate owns a normal bounded decoder stream, but never owns the
+// authoritative queue entry or sends audio until promoted by the voice worker.
+struct PreparedPlayback {
+    playback: ActivePlayback,
+    volume_percent: u8,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl PreparedPlayback {
+    fn promote(
+        self,
+        track_id: sonoryn::media::TrackId,
+        volume_percent: u8,
+    ) -> Option<ActivePlayback> {
+        if self.playback.track_id != track_id || self.volume_percent != volume_percent {
+            return None;
+        }
+        let mut playback = self.playback;
+        match playback.events.try_recv() {
+            Ok(DecoderEvent::Frame(frame)) => playback.first_frame = Some(frame),
+            // Reuse a still-running preparation even when it missed the boundary.
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            // A speculative failure must not consume the real queue entry.
+            Ok(DecoderEvent::Finished | DecoderEvent::Failed(_))
+            | Err(mpsc::error::TryRecvError::Disconnected) => return None,
+        }
+        Some(playback)
+    }
+}
+
+fn lookahead_due(position: Duration, duration: Option<Duration>) -> bool {
+    duration.is_some_and(|duration| duration.saturating_sub(position) <= LOOKAHEAD_WINDOW)
+}
+
+async fn refresh_lookahead(
+    guild_id: GuildId,
+    players: &Arc<RwLock<PlayerManager>>,
+    resolver: &Arc<dyn TrackResolver>,
+    decoder: &AudioDecoder,
+    active: Option<&ActivePlayback>,
+    volume_percent: u8,
+    prepared: &mut Option<PreparedPlayback>,
+) {
+    let Some(active) = active.filter(|active| {
+        active.sent_audio
+            && !active.paused
+            && lookahead_due(active.position, active.track.metadata.duration)
+    }) else {
+        *prepared = None;
+        return;
+    };
+    let next = players
+        .read()
+        .await
+        .next_after_completion(guild_id, active.track_id);
+    let Some(next) = next else {
+        *prepared = None;
+        return;
+    };
+    if prepared.as_ref().is_some_and(|candidate| {
+        candidate.playback.track_id == next.id && candidate.volume_percent == volume_percent
+    }) {
+        return;
+    }
+    *prepared = None;
+    let Ok(permit) = LOOKAHEAD_SLOTS.try_acquire() else {
+        return;
+    };
+    *prepared = Some(PreparedPlayback {
+        playback: ActivePlayback::spawn(
+            next,
+            resolver.clone(),
+            decoder.clone(),
+            Duration::ZERO,
+            volume_percent,
+            false,
+        ),
+        volume_percent,
+        _permit: permit,
+    });
 }
 
 async fn run_voice_worker(
@@ -845,6 +933,8 @@ async fn run_voice_worker(
         start_next_playback(guild_id, &players, &resolver, &decoder, volume_percent).await
     };
     let mut last_checkpoint = Instant::now();
+    let mut last_lookahead_check = Instant::now();
+    let mut prepared: Option<PreparedPlayback> = None;
     let mut idle_deadline = active.is_none().then(|| Instant::now() + IDLE_TIMEOUT);
     let reason = loop {
         let decoder_enabled = active.as_ref().is_some_and(|playback| !playback.paused);
@@ -916,6 +1006,20 @@ async fn run_voice_worker(
                 break VoiceWorkerStopReason::Requested;
             }
             VoiceWorkerInput::Command(Some(VoiceWorkerCommand::Playback { action, response })) => {
+                // These controls invalidate speculative audio, including encoded
+                // frames using a previous volume. Queue-only edits are rechecked
+                // periodically and against the actual next track at promotion.
+                if matches!(
+                    action,
+                    PlaybackAction::Previous
+                        | PlaybackAction::Skip
+                        | PlaybackAction::Seek { .. }
+                        | PlaybackAction::Volume { .. }
+                        | PlaybackAction::Pause
+                        | PlaybackAction::Stop
+                ) {
+                    prepared = None;
+                }
                 let result = match action {
                     PlaybackAction::CheckContext => PlaybackControlResult::Accepted,
                     PlaybackAction::Wake => {
@@ -1154,7 +1258,7 @@ async fn run_voice_worker(
                 playback.sent_audio = true;
             }
             VoiceWorkerInput::Decoder(terminal) => {
-                let Some(playback) = active.take() else {
+                let Some(mut playback) = active.take() else {
                     continue;
                 };
                 let track_id = playback.track_id;
@@ -1164,15 +1268,59 @@ async fn run_voice_worker(
                     && playback.sent_audio
                     && !ended_early(position, duration);
 
-                if playback.speaking
-                    && let Err(error) = voice_commands.send(VoiceCommand::FinishSpeaking).await
-                {
-                    // Retain the last transmitted offset on transport failure.
-                    active = Some(playback);
-                    break VoiceWorkerStopReason::VoiceFailed(error.to_string());
-                }
+                if completed {
+                    // Apply repeat policy and promote the authoritative next entry
+                    // under one lock, so queue edits cannot race the handoff.
+                    let next = {
+                        let mut players = players.write().await;
+                        let loop_mode = players.loop_mode(guild_id);
+                        if players.complete_current(guild_id, track_id)
+                            && loop_mode != LoopMode::Track
+                        {
+                            history.write().await.push(guild_id, playback.track.clone());
+                        }
+                        players.start_next(guild_id)
+                    };
+                    let candidate = prepared.take();
+                    active = next.map(|track| {
+                        candidate
+                            .and_then(|candidate| candidate.promote(track.id, volume_percent))
+                            .unwrap_or_else(|| {
+                                ActivePlayback::spawn(
+                                    track,
+                                    resolver.clone(),
+                                    decoder.clone(),
+                                    Duration::ZERO,
+                                    volume_percent,
+                                    false,
+                                )
+                            })
+                    });
+                    if let Some(next) = active.as_mut()
+                        && next.first_frame.is_some()
+                        && playback.speaking
+                    {
+                        // Preserve the 20 ms pacing clock and speaking state.
+                        // Do not inject FinishSpeaking's silence flush.
+                        next.pacer = std::mem::take(&mut playback.pacer);
+                        next.speaking = true;
+                        info!(guild_id = guild_id.get(), "prepared track handoff");
+                    } else if playback.speaking
+                        && let Err(error) =
+                            voice_commands.send(VoiceCommand::FinishSpeaking).await
+                    {
+                        break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                    }
+                } else {
+                    prepared = None;
+                    if playback.speaking
+                        && let Err(error) = voice_commands.send(VoiceCommand::FinishSpeaking).await
+                    {
+                        // Retain the last transmitted offset on transport failure.
+                        active = Some(playback);
+                        break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                    }
 
-                if !completed {
                     let refused = matches!(
                         &terminal,
                         Some(DecoderEvent::Failed(PlaybackFailure::MediaRefused))
@@ -1230,17 +1378,10 @@ async fn run_voice_worker(
                         "incomplete track; advancing without applying repeat mode"
                     );
                     players.write().await.finish_current(guild_id, track_id);
-                } else {
-                    let mut players = players.write().await;
-                    let loop_mode = players.loop_mode(guild_id);
-                    if players.complete_current(guild_id, track_id) && loop_mode != LoopMode::Track
-                    {
-                        history.write().await.push(guild_id, playback.track.clone());
-                    }
+                    active =
+                        start_next_playback(guild_id, &players, &resolver, &decoder, volume_percent)
+                            .await;
                 }
-                active =
-                    start_next_playback(guild_id, &players, &resolver, &decoder, volume_percent)
-                        .await;
             }
             VoiceWorkerInput::IdleTimeout => {
                 idle_deadline = None;
@@ -1274,6 +1415,19 @@ async fn run_voice_worker(
             .await;
             last_checkpoint = Instant::now();
         }
+        if last_lookahead_check.elapsed() >= LOOKAHEAD_INTERVAL {
+            refresh_lookahead(
+                guild_id,
+                &players,
+                &resolver,
+                &decoder,
+                active.as_ref(),
+                volume_percent,
+                &mut prepared,
+            )
+            .await;
+            last_lookahead_check = Instant::now();
+        }
         if active.is_some() {
             idle_deadline = None;
         } else if idle_deadline.is_none() {
@@ -1281,6 +1435,7 @@ async fn run_voice_worker(
         }
     };
 
+    drop(prepared);
     if matches!(&reason, VoiceWorkerStopReason::IdleTimedOut) {
         let mut checkpoints = checkpoints.write().await;
         if checkpoints
@@ -1373,7 +1528,11 @@ async fn start_next_playback(
 }
 
 async fn recv_decoder_event(active: &mut Option<ActivePlayback>) -> Option<DecoderEvent> {
-    active.as_mut()?.events.recv().await
+    let playback = active.as_mut()?;
+    if let Some(frame) = playback.first_frame.take() {
+        return Some(DecoderEvent::Frame(frame));
+    }
+    playback.events.recv().await
 }
 
 async fn run_decoder(
@@ -1483,7 +1642,16 @@ async fn disconnect_gateway_voice(gateway: &mut GatewayConnection, guild_id: Gui
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_DECODER_RECOVERY_ATTEMPTS, ended_early, should_recover};
+    use super::{MAX_DECODER_RECOVERY_ATTEMPTS, ended_early, lookahead_due, should_recover};
+
+    #[test]
+    fn lookahead_only_starts_near_a_known_track_end() {
+        let duration = Some(Duration::from_secs(120));
+        assert!(!lookahead_due(Duration::from_secs(94), duration));
+        assert!(lookahead_due(Duration::from_secs(95), duration));
+        assert!(lookahead_due(Duration::from_secs(120), duration));
+        assert!(!lookahead_due(Duration::from_secs(120), None));
+    }
 
     #[test]
     fn half_track_is_not_a_successful_completion() {
