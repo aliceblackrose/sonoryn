@@ -9,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
+    time::Duration,
 };
 
 use opus_pure::OpusDecoder;
@@ -16,10 +17,11 @@ use symphonia::core::{
     audio::SampleBuffer,
     codecs::{CODEC_TYPE_AAC, CODEC_TYPE_OPUS, CODEC_TYPE_PCM_S16LE, DecoderOptions},
     errors::Error,
-    formats::FormatOptions,
+    formats::{FormatOptions, SeekMode, SeekTo},
     io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
     probe::Hint,
+    units::TimeBase,
 };
 use tokio::sync::{Semaphore, mpsc};
 
@@ -30,6 +32,8 @@ use pcm::{Message, Pcm};
 use source::HttpSource;
 
 static WORKERS: Semaphore = Semaphore::const_new(64);
+const SEEK_PREROLL: Duration = Duration::from_millis(120);
+const SEEK_FALLBACK: &str = "native packet seek unavailable";
 
 #[derive(Debug)]
 pub(super) struct NativeStream {
@@ -57,7 +61,8 @@ impl NativeStream {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let status = Arc::new(AtomicU16::new(0));
-            let source: Result<Box<dyn MediaSource>, DecodeError> = match media.delivery {
+            let open_source = || -> Result<Box<dyn MediaSource>, DecodeError> {
+                match media.delivery {
                 MediaDelivery::Direct => {
                     HttpSource::open(&media, ipv4_only, worker_cancel.clone(), status.clone())
                         .map(|source| Box::new(source) as Box<dyn MediaSource>)
@@ -70,9 +75,24 @@ impl NativeStream {
                     options,
                 )
                 .map(|source| Box::new(source) as Box<dyn MediaSource>),
+                }
             };
-            let result =
-                source.and_then(|source| decode(source, options, &sender, &worker_cancel, &volume));
+            let direct = media.delivery == MediaDelivery::Direct;
+            let mut result = open_source().and_then(|source| {
+                decode(source, options, &sender, &worker_cancel, &volume, direct)
+            });
+            // A failed packet seek may have moved the demuxer. Reopen from byte
+            // zero, rather than decoding from an unknown offset. No frames have
+            // been emitted on this error path.
+            if matches!(&result, Err(DecodeError::Native(message)) if *message == SEEK_FALLBACK)
+                && !worker_cancel.load(Ordering::Relaxed)
+                && status.load(Ordering::Relaxed) == 0
+            {
+                tracing::debug!("native packet seek unavailable; using sequential seek");
+                result = open_source().and_then(|source| {
+                    decode(source, options, &sender, &worker_cancel, &volume, false)
+                });
+            }
             if !worker_cancel.load(Ordering::Relaxed) {
                 let code = status.load(Ordering::Relaxed);
                 let terminal = if code != 0 {
@@ -128,6 +148,7 @@ fn decode(
     sender: &mpsc::Sender<Message>,
     cancel: &AtomicBool,
     volume: &LiveVolume,
+    direct_seek: bool,
 ) -> Result<(), DecodeError> {
     let stream = MediaSourceStream::new(source, Default::default());
     let mut format = symphonia::default::get_probe()
@@ -151,6 +172,57 @@ fn decode(
         .ok_or(DecodeError::Native("unsupported or missing audio track"))?;
     let id = track.id;
     let params = track.codec_params.clone();
+    let mut options = options;
+    let mut first_packet = None;
+    let mut seeked_from_start = false;
+    // Short offsets are cheaper to decode normally. For direct seekable media,
+    // jump to an earlier packet and discard only the residual PCM/preroll.
+    if direct_seek
+        && options.start_at() > SEEK_PREROLL
+        && let Some(base) = params.time_base
+    {
+        let requested = options.start_at();
+        let preroll = requested.saturating_sub(SEEK_PREROLL);
+        let timestamp = timestamp_at(base, params.start_ts, preroll)
+            .ok_or(DecodeError::Native(SEEK_FALLBACK))?;
+        let seeked = format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts: timestamp,
+                    track_id: id,
+                },
+            )
+            .map_err(|_| DecodeError::Native(SEEK_FALLBACK))?;
+        if seeked.track_id != id {
+            return Err(DecodeError::Native(SEEK_FALLBACK));
+        }
+        // Verify the real first selected packet, not just the reported seek point.
+        let packet = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DecodeError::Native("cancelled"));
+            }
+            let packet = format
+                .next_packet()
+                .map_err(|_| DecodeError::Native(SEEK_FALLBACK))?;
+            if packet.track_id() == id {
+                break packet;
+            }
+        };
+        let landed = packet_offset(base, params.start_ts, packet.ts())
+            .ok_or(DecodeError::Native(SEEK_FALLBACK))?;
+        if landed > preroll {
+            return Err(DecodeError::Native(SEEK_FALLBACK));
+        }
+        seeked_from_start = !landed.is_zero();
+        options = options.with_start_at(requested.saturating_sub(landed));
+        first_packet = Some(packet);
+        tracing::debug!(
+            target_ms = requested.as_millis() as u64,
+            landed_ms = landed.as_millis() as u64,
+            "native packet seek"
+        );
+    }
     let mut opus = None;
     let mut decoder = None;
     let mut preskip = 0;
@@ -163,7 +235,8 @@ fn decode(
         let mut codec = OpusDecoder::new(48_000, 2)
             .map_err(|_| DecodeError::Native("Opus decoder initialization failed"))?;
         codec.gain_q8 = gain;
-        preskip = skip;
+        // Opus pre-skip applies at stream start, not at a mid-stream packet.
+        preskip = if seeked_from_start { 0 } else { skip };
         opus = Some(codec);
         48_000
     } else {
@@ -184,7 +257,7 @@ fn decode(
         if cancel.load(Ordering::Relaxed) {
             return Err(DecodeError::Native("cancelled"));
         }
-        let packet = match format.next_packet() {
+        let packet = match first_packet.take().map_or_else(|| format.next_packet(), Ok) {
             Ok(packet) => packet,
             Err(Error::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(_) => return Err(DecodeError::Native("media demux failed")),
@@ -235,6 +308,28 @@ fn decode(
     pcm.finish()
 }
 
+fn timestamp_at(base: TimeBase, start: u64, offset: Duration) -> Option<u64> {
+    if base.numer == 0 || base.denom == 0 {
+        return None;
+    }
+    let ticks = offset.as_nanos().checked_mul(u128::from(base.denom))?
+        / (u128::from(base.numer) * 1_000_000_000);
+    start.checked_add(u64::try_from(ticks).ok()?)
+}
+
+fn packet_offset(base: TimeBase, start: u64, timestamp: u64) -> Option<Duration> {
+    if base.numer == 0 || base.denom == 0 {
+        return None;
+    }
+    let ticks = timestamp.checked_sub(start)?;
+    let nanos = u128::from(ticks) * u128::from(base.numer) * 1_000_000_000
+        / u128::from(base.denom);
+    Some(Duration::new(
+        u64::try_from(nanos / 1_000_000_000).ok()?,
+        (nanos % 1_000_000_000) as u32,
+    ))
+}
+
 fn opus_header(head: &[u8]) -> Result<(usize, i32), DecodeError> {
     if head.len() < 19
         || &head[..8] != b"OpusHead"
@@ -257,7 +352,8 @@ mod tests {
     use gloamwire::voice::VoiceOpusFrameDuration;
     use tokio::sync::mpsc;
 
-    use super::{decode, opus_header};
+    use super::{decode, opus_header, packet_offset, timestamp_at};
+    use symphonia::core::units::TimeBase;
     use crate::media::{DecodeOptions, LiveVolume};
 
     fn wav(rate: u32, channels: u16, frames: usize) -> Vec<u8> {
@@ -289,6 +385,7 @@ mod tests {
                 &sender,
                 &AtomicBool::new(false),
                 &LiveVolume::new(100),
+                true,
             )
             .expect("decode WAV");
             let mut count = 0;
@@ -316,10 +413,46 @@ mod tests {
             &sender,
             &AtomicBool::new(false),
             &LiveVolume::new(0),
+            true,
         )
         .expect("decode and seek");
         assert!(receiver.try_recv().unwrap().unwrap().is_some());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn native_seek_timestamp_math_respects_track_origin() {
+        let base = TimeBase::new(1, 1000);
+        assert_eq!(
+            timestamp_at(base, 50, Duration::from_millis(1234)),
+            Some(1284)
+        );
+        assert_eq!(
+            packet_offset(base, 50, 1284),
+            Some(Duration::from_millis(1234))
+        );
+        assert_eq!(packet_offset(base, 50, 49), None);
+    }
+
+    #[test]
+    fn packet_seek_preserves_expected_remaining_wav_frames() {
+        // A one-second source, seeking to 940 ms, should emit three frames.
+        let (sender, mut receiver) = mpsc::channel(8);
+        decode(
+            Box::new(Cursor::new(wav(48_000, 2, 48_000))),
+            DecodeOptions::new().with_start_at(Duration::from_millis(940)),
+            &sender,
+            &AtomicBool::new(false),
+            &LiveVolume::new(100),
+            true,
+        )
+        .expect("seek WAV");
+        let mut count = 0;
+        while let Ok(message) = receiver.try_recv() {
+            assert!(message.expect("frame").is_some());
+            count += 1;
+        }
+        assert_eq!(count, 3);
     }
 
     #[test]
@@ -332,6 +465,7 @@ mod tests {
                 &sender,
                 &AtomicBool::new(true),
                 &LiveVolume::new(100),
+                true,
             )
             .is_err()
         );
