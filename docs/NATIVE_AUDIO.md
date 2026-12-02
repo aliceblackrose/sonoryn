@@ -22,8 +22,11 @@ Volume changes do not reopen media, cancel the decoder, reset the pacer or
 finish speaking. Buffered packets retain their previous gain. Tests exercise
 gain changes, mute, restoration and independent control handles.
 
-Seeking currently decodes and discards samples from the beginning. Long seeks
-may hit the stall deadline. Opus passthrough is not enabled because pre-skip,
+Direct media seeking uses the container time base and a packet seek with 120 ms
+of requested preroll, then discards residual decoded PCM. The first selected
+packet is checked against the requested seek point. If packet seeking fails,
+the source is reopened from the beginning and sequential seeking is used;
+long fallback seeks may still hit the stall deadline. HLS remains sequential. Opus passthrough is not enabled because pre-skip,
 padding, gain, packet duration and seek semantics require validation.
 
 ## Segmented playback
