@@ -51,8 +51,8 @@ impl NativeStream {
         let media = media.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        // One extra frame of buffering inside the decoder; playback's own
-        // bounded channel remains unchanged.
+        // One extra frame of buffering inside the decoder; the playback
+        // channel absorbs short scheduling and media input stalls.
         let (sender, receiver) = mpsc::channel(1);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -178,6 +178,8 @@ fn decode(
     };
     let mut pcm = Pcm::new(rate, options, sender, cancel, volume)?;
     let mut opus_pcm = vec![0.0; 5760 * 2];
+    // Reuse the conversion buffer when packet capacity and channel count permit.
+    let mut sample_buffer: Option<(usize, usize, SampleBuffer<f32>)> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(DecodeError::Native("cancelled"));
@@ -213,9 +215,20 @@ fn decode(
             if spec.rate != rate || !(1..=2).contains(&spec.channels.count()) {
                 return Err(DecodeError::Native("unsupported or changing audio format"));
             }
-            let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            let capacity = decoded.capacity();
+            let channels = spec.channels.count();
+            if sample_buffer.as_ref().is_none_or(|(previous, count, _)| {
+                *previous < capacity || *count != channels
+            }) {
+                sample_buffer = Some((
+                    capacity,
+                    channels,
+                    SampleBuffer::<f32>::new(capacity as u64, spec),
+                ));
+            }
+            let (_, _, buffer) = sample_buffer.as_mut().expect("sample buffer initialized");
             buffer.copy_interleaved_ref(decoded);
-            pcm.push(buffer.samples(), spec.channels.count())?;
+            pcm.push(buffer.samples(), channels)?;
         }
     }
     pcm.finish()
