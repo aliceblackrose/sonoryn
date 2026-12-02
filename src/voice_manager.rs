@@ -13,7 +13,7 @@ use gloamwire::{
     voice::{
         DaveProviderLifecycle, DaveVoiceSession, VoiceCommand, VoiceConnectionInfo, VoiceDriver,
         VoiceError, VoiceFramePacer, VoiceGatewayConfig, VoiceGatewayEvent, VoiceRendezvous,
-        VoiceRendezvousStatus, VoiceResult, VoiceSpeakingFlags,
+        VoiceReconnectStrategy, VoiceRendezvousStatus, VoiceResult, VoiceSpeakingFlags,
     },
 };
 use sonoryn::{
@@ -37,6 +37,8 @@ use crate::{
 };
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RECONNECT_ATTEMPTS: u8 = 5;
+const RECONNECT_STABLE_WINDOW: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // Pending joins and live workers share one admission budget.
 const MAX_VOICE_SESSIONS: usize = 64;
@@ -54,6 +56,16 @@ struct PendingJoin {
     channel_id: ChannelId,
     rendezvous: VoiceRendezvous,
     response: oneshot::Sender<VoiceJoinResult>,
+    bot_id: UserId,
+    reconnect_attempt: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ReconnectRequest {
+    ticket: u64,
+    channel_id: ChannelId,
+    bot_id: UserId,
+    attempt: u8,
 }
 
 struct VoiceWorkerHandle {
@@ -62,6 +74,9 @@ struct VoiceWorkerHandle {
     commands: mpsc::Sender<VoiceWorkerCommand>,
     ready: Arc<AtomicBool>,
     leaving: bool,
+    bot_id: UserId,
+    reconnect_attempt: u8,
+    started_at: Instant,
 }
 
 struct VoiceWorkerServices {
@@ -89,12 +104,34 @@ enum VoiceWorkerCommand {
 pub(crate) enum VoiceWorkerStopReason {
     Requested,
     IdleTimedOut,
-    ConnectFailed(String),
-    VoiceFailed(String),
+    ConnectFailed { error: String, retry: bool },
+    VoiceFailed { error: String, retry: bool },
+}
+
+impl VoiceWorkerStopReason {
+    fn voice_failure(error: VoiceError) -> Self {
+        let retry = recoverable_voice_error(&error);
+        Self::VoiceFailed { error: error.to_string(), retry }
+    }
+}
+
+fn recoverable_voice_error(error: &VoiceError) -> bool {
+    !matches!(
+        error,
+        VoiceError::Closed { code: Some(code), .. }
+            if code.reconnect_strategy() == VoiceReconnectStrategy::Stop
+    )
+}
+
+fn reconnect_delay(attempt: u8) -> Option<Duration> {
+    (1..=MAX_RECONNECT_ATTEMPTS)
+        .contains(&attempt)
+        .then(|| Duration::from_secs(1_u64 << (attempt - 1)))
 }
 
 #[derive(Debug)]
 pub(crate) enum VoiceWorkerEvent {
+    ReconnectDue { guild_id: GuildId, ticket: u64 },
     JoinTimedOut {
         guild_id: GuildId,
         request_id: u64,
@@ -108,6 +145,7 @@ pub(crate) enum VoiceWorkerEvent {
 
 pub(crate) struct VoiceManager {
     pending: HashMap<GuildId, PendingJoin>,
+    reconnecting: HashMap<GuildId, ReconnectRequest>,
     workers: HashMap<GuildId, VoiceWorkerHandle>,
     worker_events: mpsc::Sender<VoiceWorkerEvent>,
     tasks: JoinSet<()>,
@@ -130,6 +168,7 @@ impl VoiceManager {
         (
             Self {
                 pending: HashMap::new(),
+                reconnecting: HashMap::new(),
                 workers: HashMap::new(),
                 worker_events,
                 tasks: JoinSet::new(),
@@ -158,7 +197,7 @@ impl VoiceManager {
                 channel_id,
                 response,
             } => {
-                self.join_voice(guild_id, channel_id, response, gateway, bot_user_id)
+                self.join_voice(guild_id, channel_id, response, gateway, bot_user_id, 0)
                     .await;
             }
             GatewayControl::LeaveVoice {
@@ -220,6 +259,9 @@ impl VoiceManager {
                         "Discord has not allocated a voice server for this guild yet.".to_owned(),
                     ));
                     disconnect_gateway_voice(gateway, guild_id).await;
+                    if pending.reconnect_attempt > 0 {
+                        self.schedule_reconnect(guild_id, pending.channel_id, pending.bot_id, pending.reconnect_attempt + 1).await;
+                    }
                 }
             }
         }
@@ -233,6 +275,15 @@ impl VoiceManager {
         gateway: &mut GatewayConnection,
     ) {
         match event {
+            VoiceWorkerEvent::ReconnectDue { guild_id, ticket } => {
+                if self.reconnecting.get(&guild_id).is_some_and(|request| request.ticket == ticket) {
+                    let request = self.reconnecting.remove(&guild_id).expect("reconnect ticket checked");
+                    if !self.players.read().await.snapshot(guild_id).is_idle() {
+                        let (response, _result) = oneshot::channel();
+                        self.join_voice(guild_id, request.channel_id, response, gateway, Some(request.bot_id), request.attempt).await;
+                    }
+                }
+            }
             VoiceWorkerEvent::JoinTimedOut {
                 guild_id,
                 request_id,
@@ -251,6 +302,9 @@ impl VoiceManager {
                     ));
                     warn!(guild_id = guild_id.get(), "voice join rendezvous timed out");
                     disconnect_gateway_voice(gateway, guild_id).await;
+                    if pending.reconnect_attempt > 0 {
+                        self.schedule_reconnect(guild_id, pending.channel_id, pending.bot_id, pending.reconnect_attempt + 1).await;
+                    }
                 }
             }
             VoiceWorkerEvent::Stopped {
@@ -266,11 +320,8 @@ impl VoiceManager {
                     return;
                 }
 
-                let leaving = self
-                    .workers
-                    .remove(&guild_id)
-                    .is_some_and(|worker| worker.leaving);
-                if leaving {
+                let worker = self.workers.remove(&guild_id).expect("generation checked");
+                if worker.leaving {
                     self.players.write().await.clear(guild_id);
                 }
                 match reason {
@@ -285,27 +336,73 @@ impl VoiceManager {
                         );
                         disconnect_gateway_voice(gateway, guild_id).await;
                     }
-                    VoiceWorkerStopReason::ConnectFailed(error) => {
+                    VoiceWorkerStopReason::ConnectFailed { error, retry } => {
                         warn!(
                             guild_id = guild_id.get(),
                             error = %error,
                             "voice worker failed to connect"
                         );
                         disconnect_gateway_voice(gateway, guild_id).await;
+                        if retry && !worker.leaving && worker.reconnect_attempt > 0 {
+                            self.schedule_reconnect(guild_id, worker.channel_id, worker.bot_id, worker.reconnect_attempt + 1).await;
+                        }
                     }
-                    VoiceWorkerStopReason::VoiceFailed(error) => {
+                    VoiceWorkerStopReason::VoiceFailed { error, retry } => {
                         warn!(
                             guild_id = guild_id.get(),
                             error = %error,
                             "voice worker stopped after voice transport failure"
                         );
                         disconnect_gateway_voice(gateway, guild_id).await;
+                        if retry && !worker.leaving {
+                            let attempt = if worker.started_at.elapsed() >= RECONNECT_STABLE_WINDOW {
+                                1
+                            } else {
+                                worker.reconnect_attempt + 1
+                            };
+                            self.schedule_reconnect(guild_id, worker.channel_id, worker.bot_id, attempt).await;
+                        }
                     }
                 }
             }
         }
 
         self.reap_tasks();
+    }
+
+    async fn schedule_reconnect(
+        &mut self,
+        guild_id: GuildId,
+        channel_id: ChannelId,
+        bot_id: UserId,
+        attempt: u8,
+    ) {
+        if self.players.read().await.snapshot(guild_id).is_idle() {
+            return;
+        }
+        let Some(delay) = reconnect_delay(attempt) else {
+            warn!(guild_id = guild_id.get(), "voice reconnect attempts exhausted; playback checkpoint retained");
+            return;
+        };
+        if self.pending.contains_key(&guild_id)
+            || self.workers.contains_key(&guild_id)
+            || self.reconnecting.contains_key(&guild_id)
+        {
+            return;
+        }
+        let ticket = self.next_id();
+        self.reconnecting.insert(guild_id, ReconnectRequest { ticket, channel_id, bot_id, attempt });
+        info!(
+            guild_id = guild_id.get(),
+            attempt,
+            delay_ms = delay.as_millis() as u64,
+            "scheduled voice reconnect"
+        );
+        let events = self.worker_events.clone();
+        tokio::spawn(async move {
+            sleep(delay).await;
+            let _ = events.send(VoiceWorkerEvent::ReconnectDue { guild_id, ticket }).await;
+        });
     }
 
     pub(crate) fn reject_control(control: GatewayControl) {
@@ -329,6 +426,7 @@ impl VoiceManager {
     }
 
     pub(crate) async fn shutdown(&mut self, gateway: &mut GatewayConnection) {
+        self.reconnecting.clear();
         let pending = self.pending.drain().collect::<Vec<_>>();
         for (guild_id, pending) in pending {
             let _ = pending.response.send(VoiceJoinResult::Cancelled);
@@ -369,7 +467,7 @@ impl VoiceManager {
             return;
         }
         let (response, _result) = oneshot::channel();
-        self.join_voice(guild_id, channel_id, response, gateway, Some(bot_id))
+        self.join_voice(guild_id, channel_id, response, gateway, Some(bot_id), 0)
             .await;
     }
 
@@ -380,6 +478,7 @@ impl VoiceManager {
         response: oneshot::Sender<VoiceJoinResult>,
         gateway: &mut GatewayConnection,
         bot_user_id: Option<UserId>,
+        reconnect_attempt: u8,
     ) {
         if let Some(worker) = self.workers.get(&guild_id) {
             let result = if worker.leaving {
@@ -403,7 +502,14 @@ impl VoiceManager {
             return;
         }
 
-        if self.pending.len().saturating_add(self.workers.len()) >= MAX_VOICE_SESSIONS {
+        if let Some(reconnect) = self.reconnecting.get(&guild_id) {
+            let _ = response.send(VoiceJoinResult::InProgress {
+                channel_id: reconnect.channel_id,
+            });
+            return;
+        }
+
+        if self.pending.len() + self.workers.len() + self.reconnecting.len() >= MAX_VOICE_SESSIONS {
             let _ = response.send(VoiceJoinResult::Failed(
                 "Sonoryn is at voice session capacity. Try again later.".to_owned(),
             ));
@@ -422,6 +528,9 @@ impl VoiceManager {
             let _ = response.send(VoiceJoinResult::Failed(format!(
                 "Failed to request the voice join: {error}"
             )));
+            if reconnect_attempt > 0 {
+                self.schedule_reconnect(guild_id, channel_id, bot_user_id, reconnect_attempt + 1).await;
+            }
             return;
         }
 
@@ -433,6 +542,8 @@ impl VoiceManager {
                 channel_id,
                 rendezvous: VoiceRendezvous::new(guild_id, bot_user_id),
                 response,
+                bot_id: bot_user_id,
+                reconnect_attempt,
             },
         );
 
@@ -469,7 +580,8 @@ impl VoiceManager {
                 self.pending
                     .get(&guild_id)
                     .map(|pending| pending.channel_id)
-            });
+            })
+            .or_else(|| self.reconnecting.get(&guild_id).map(|request| request.channel_id));
         let mut checkpoints = self.checkpoints.write().await;
         let expected = expected.or_else(|| {
             checkpoints
@@ -484,6 +596,11 @@ impl VoiceManager {
         }
         checkpoints.remove(&guild_id);
         drop(checkpoints);
+        if let Some(request) = self.reconnecting.remove(&guild_id) {
+            self.players.write().await.clear(guild_id);
+            let _ = response.send(VoiceLeaveResult::CancelledJoin { channel_id: request.channel_id });
+            return;
+        }
         if let Some(pending) = self.pending.remove(&guild_id) {
             let channel_id = pending.channel_id;
             let _ = pending.response.send(VoiceJoinResult::Cancelled);
@@ -582,6 +699,9 @@ impl VoiceManager {
                 commands,
                 ready: ready.clone(),
                 leaving: false,
+                bot_id: pending.bot_id,
+                reconnect_attempt: pending.reconnect_attempt,
+                started_at: Instant::now(),
             },
         );
 
@@ -823,6 +943,7 @@ async fn run_voice_worker(
             match result {
                 Ok(session) => session,
                 Err(error) => {
+                    let retry = recoverable_voice_error(&error);
                     let message = error.to_string();
                     let _ = response.send(VoiceJoinResult::Failed(format!(
                         "Failed to establish the Discord voice session: {message}"
@@ -831,7 +952,7 @@ async fn run_voice_worker(
                         &worker_events,
                         guild_id,
                         generation,
-                        VoiceWorkerStopReason::ConnectFailed(message),
+                        VoiceWorkerStopReason::ConnectFailed { error: message, retry },
                     )
                     .await;
                     return;
@@ -845,7 +966,7 @@ async fn run_voice_worker(
                 &worker_events,
                 guild_id,
                 generation,
-                VoiceWorkerStopReason::ConnectFailed(message),
+                VoiceWorkerStopReason::ConnectFailed { error: message, retry: true },
             )
             .await;
             return;
@@ -906,7 +1027,7 @@ async fn run_voice_worker(
     };
     let mut last_checkpoint = Instant::now();
     let mut idle_deadline = active.is_none().then(|| Instant::now() + IDLE_TIMEOUT);
-    let reason = loop {
+    let mut reason = loop {
         let decoder_enabled = active.as_ref().is_some_and(|playback| !playback.paused);
         let idle = active.is_none();
         let deadline = idle_deadline.unwrap_or_else(|| Instant::now() + IDLE_TIMEOUT);
@@ -1031,7 +1152,7 @@ async fn run_voice_worker(
                                 && let Err(error) =
                                     voice_commands.send(VoiceCommand::FinishSpeaking).await
                             {
-                                break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                                break VoiceWorkerStopReason::voice_failure(error);
                             }
                         }
                         active = start_next_playback(
@@ -1060,7 +1181,7 @@ async fn run_voice_worker(
                             && let Err(error) =
                                 voice_commands.send(VoiceCommand::FinishSpeaking).await
                         {
-                            break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                            break VoiceWorkerStopReason::voice_failure(error);
                         }
                         let finished = players.write().await.finish_current(guild_id, track_id);
                         if finished && let Some(track) = current {
@@ -1101,7 +1222,7 @@ async fn run_voice_worker(
                                 && let Err(error) =
                                     voice_commands.send(VoiceCommand::FinishSpeaking).await
                             {
-                                break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                                break VoiceWorkerStopReason::voice_failure(error);
                             }
                             active = Some(ActivePlayback::spawn(
                                 track,
@@ -1131,7 +1252,7 @@ async fn run_voice_worker(
                                 if let Err(error) =
                                     voice_commands.send(VoiceCommand::FinishSpeaking).await
                                 {
-                                    break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                                    break VoiceWorkerStopReason::voice_failure(error);
                                 }
                                 playback.speaking = false;
                             }
@@ -1158,7 +1279,7 @@ async fn run_voice_worker(
                                 && let Err(error) =
                                     voice_commands.send(VoiceCommand::FinishSpeaking).await
                             {
-                                break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                                break VoiceWorkerStopReason::voice_failure(error);
                             }
                         }
                         if removed.is_idle() {
@@ -1180,7 +1301,7 @@ async fn run_voice_worker(
             }
             VoiceWorkerInput::Voice(Ok(_)) => {}
             VoiceWorkerInput::Voice(Err(error)) => {
-                break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                break VoiceWorkerStopReason::voice_failure(error);
             }
             VoiceWorkerInput::Decoder(Some(DecoderEvent::Frame(frame))) => {
                 let Some(playback) = active.as_mut() else {
@@ -1191,13 +1312,13 @@ async fn run_voice_worker(
                         .send(VoiceCommand::SetSpeaking(VoiceSpeakingFlags::MICROPHONE))
                         .await
                     {
-                        break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                        break VoiceWorkerStopReason::voice_failure(error);
                     }
                     playback.speaking = true;
                 }
                 playback.pacer.wait_for_next_frame().await;
                 if let Err(error) = frame.as_voice_frame() {
-                    break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                    break VoiceWorkerStopReason::voice_failure(error);
                 }
                 let duration = frame.duration();
                 let send_started = Instant::now();
@@ -1208,7 +1329,7 @@ async fn run_voice_worker(
                     })
                     .await
                 {
-                    break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                    break VoiceWorkerStopReason::voice_failure(error);
                 }
                 let now = Instant::now();
                 if !playback.sent_audio {
@@ -1255,7 +1376,7 @@ async fn run_voice_worker(
                 {
                     // Retain the last transmitted offset on transport failure.
                     active = Some(playback);
-                    break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                    break VoiceWorkerStopReason::voice_failure(error);
                 }
 
                 if !completed {
@@ -1395,6 +1516,11 @@ async fn run_voice_worker(
             error = %error,
             "failed to gracefully close Discord voice session"
         );
+        // A command sender may only see that its reply channel closed. The
+        // driver's join result carries the original WebSocket/heartbeat error.
+        if matches!(&reason, VoiceWorkerStopReason::VoiceFailed { .. }) {
+            reason = VoiceWorkerStopReason::voice_failure(error);
+        }
     }
 
     send_stopped(&worker_events, guild_id, generation, reason).await;
@@ -1587,6 +1713,27 @@ mod tests {
     };
     use gloamwire::voice::VoiceOpusFrameDuration;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn voice_reconnect_backoff_is_bounded() {
+        assert_eq!(super::reconnect_delay(0), None);
+        for (attempt, seconds) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 16)] {
+            assert_eq!(super::reconnect_delay(attempt), Some(Duration::from_secs(seconds)));
+        }
+        assert_eq!(super::reconnect_delay(6), None);
+    }
+
+    #[test]
+    fn terminal_voice_close_codes_do_not_reconnect() {
+        use gloamwire::voice::{VoiceCloseCode, VoiceError};
+        for code in [4004, 4014, 4017, 4021, 4022] {
+            assert!(!super::recoverable_voice_error(&VoiceError::Closed {
+                code: Some(VoiceCloseCode(code)),
+                reason: String::new(),
+            }));
+        }
+        assert!(super::recoverable_voice_error(&VoiceError::HeartbeatNotAcknowledged));
+    }
 
     fn audio_frame() -> DecoderEvent {
         DecoderEvent::Frame(EncodedOpusFrame::new(
