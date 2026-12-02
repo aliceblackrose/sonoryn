@@ -55,6 +55,6 @@ the scripts default to main, with `SONORYN_REF` available to select a branch.
 - [ ] Measure CPU, memory, startup latency and audio quality.
 - [ ] Review codec conformance and dependencies.
 
-The voice worker uses a bounded ten-frame channel (200 ms of encoded audio), 20 ms position accounting,
+The voice worker uses a 25-frame channel and a bounded 25-frame startup/underrun reserve, 20 ms position accounting,
 voice pacing, DAVE protection, bounded recovery and stall timeout. Tests must
 use authorized media or local fixtures.
