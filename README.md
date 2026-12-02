@@ -170,7 +170,7 @@ Queue positions are one-based and refer only to the queued entries under **Queue
 | YouTube playlist expansion | Not supported by the current extractor |
 | Non-YouTube sources | Not supported |
 | Live URLs | Recognized; live playback needs broader validation |
-| Seeking and HLS playback | Limited by media format and source compatibility |
+| Seeking and HLS playback | Direct-media packet seeking with sequential fallback; HLS limited by media format and source compatibility |
 | Production deployment and sharding | Not ready |
 
 Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
