@@ -26,6 +26,8 @@ pub(crate) enum PlaybackAction {
     Wake,
     Previous,
     Skip,
+    SkipTo { position: usize },
+    Jump { track_id: sonoryn::media::TrackId },
     SkipVoted { track_id: sonoryn::media::TrackId, required: usize },
     Seek { position_millis: u64 },
     Volume { percent: u8 },

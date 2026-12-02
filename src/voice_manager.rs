@@ -984,7 +984,39 @@ async fn run_voice_worker(
                         .await;
                         PlaybackControlResult::Accepted
                     }
-                    PlaybackAction::Skip | PlaybackAction::SkipVoted { .. } => {
+                    PlaybackAction::Skip
+                    | PlaybackAction::SkipVoted { .. }
+                    | PlaybackAction::SkipTo { .. }
+                    | PlaybackAction::Jump { .. } => {
+                        match action {
+                            PlaybackAction::Jump { track_id } => {
+                                if active.as_ref().is_some_and(|playback| playback.track_id == track_id) {
+                                    let _ = response.send(PlaybackControlResult::Accepted);
+                                    continue;
+                                }
+                                if !players.write().await.prioritize_queued(guild_id, track_id) {
+                                    let _ = response.send(PlaybackControlResult::Failed("The requested track is no longer queued.".to_owned()));
+                                    continue;
+                                }
+                                if active.is_none() {
+                                    active = start_next_playback(guild_id, &players, &resolver, &decoder, volume_percent).await;
+                                    let result = if active.is_some() { PlaybackControlResult::Accepted } else { PlaybackControlResult::NothingPlaying };
+                                    let _ = response.send(result);
+                                    continue;
+                                }
+                            }
+                            PlaybackAction::SkipTo { position } => {
+                                if active.is_none() {
+                                    let _ = response.send(PlaybackControlResult::NothingPlaying);
+                                    continue;
+                                }
+                                if !players.write().await.discard_before(guild_id, position) {
+                                    let _ = response.send(PlaybackControlResult::Failed("That queue position does not exist.".to_owned()));
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
                         if let PlaybackAction::SkipVoted { track_id, required } = action
                             && (!active.as_ref().is_some_and(|playback| playback.track_id == track_id)
                                 || !players.read().await.skip_vote_ready(guild_id, track_id, required))

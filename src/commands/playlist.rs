@@ -1,4 +1,5 @@
 use gloam_commands::prelude::*;
+use rand::seq::SliceRandom;
 use gloamwire::model::{ChannelId, GuildId, UserId};
 use sonoryn::{
     media::{MAX_PLAYLIST_ITEMS, RequestedBy, TrackRequest},
@@ -30,6 +31,22 @@ pub(crate) async fn playlist(
     #[min = 1]
     #[max = 25]
     limit: Option<i64>,
+) -> Result<()> {
+    enqueue_playlist(ctx, url, limit, PlaylistOrder::Normal).await
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PlaylistOrder {
+    Normal,
+    Reverse,
+    Shuffle,
+}
+
+pub(super) async fn enqueue_playlist(
+    ctx: Context<AppState>,
+    url: String,
+    limit: Option<i64>,
+    order: PlaylistOrder,
 ) -> Result<()> {
     let interaction = ctx.interaction();
     let Some(guild_id) = interaction.guild_id else {
@@ -70,7 +87,7 @@ pub(crate) async fn playlist(
         return Ok(());
     }
     ctx.defer_ephemeral().await?;
-    let resolved = match ctx.data().resolver.resolve_playlist(&request, limit).await {
+    let mut resolved = match ctx.data().resolver.resolve_playlist(&request, limit).await {
         Ok(resolved) => resolved,
         Err(error) => {
             ctx.reply_status(format!("I could not resolve that playlist: {error}"))
@@ -122,6 +139,11 @@ pub(crate) async fn playlist(
         }
     }
 
+    match order {
+        PlaylistOrder::Normal => {}
+        PlaylistOrder::Reverse => resolved.reverse(),
+        PlaylistOrder::Shuffle => resolved.shuffle(&mut rand::rng()),
+    }
     let added = resolved.len();
     let first_position = {
         let mut players = ctx.data().player_manager.write().await;

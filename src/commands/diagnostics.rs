@@ -85,7 +85,7 @@ pub(crate) async fn help(ctx: Context<AppState>) -> Result<()> {
         "Join a voice channel and use `/play` to search for a song or paste a URL.",
     );
     embed.fields = vec![
-        ui::section("Listen", "`/play` · `/nowplaying` · `/np`"),
+        ui::section("Listen", "`/play` · `/superplay` · `/nowplaying` · `/np`"),
         ui::section(
             "Playback",
             "`/pause` · `/resume` · `/skip` · `/voteskip` · `/previous` · `/stop` · `/seek` · `/volume` · `/autopause`",

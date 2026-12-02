@@ -20,6 +20,9 @@ Implemented prototype commands:
 - `/summon` — alias for `/join`.
 - `/version` — show the application version.
 - `/np` — alias for `/nowplaying`.
+- `/superplay mode query` — play a song next, jump to a song, or enqueue a playlist in original, reversed, or shuffled order (up to 25 tracks).
+- `/skip to` — optionally skip to an upcoming queue position.
+- `/remove position until` — optionally remove an inclusive upcoming queue range.
 - `/autopause` — toggle pausing the next queued track after natural completion; `/resume` continues.
 - `/managesources` — Manage Server permission required; show or edit semicolon-separated domain rules for new song and playlist requests. Deny rules win. An empty allowlist permits any supported source. Existing queue/history entries are unaffected. Settings persist in SQLite.
 - `/pause` and `/resume` — pause/resume frame consumption without blocking Voice Gateway/DAVE processing.

@@ -88,6 +88,10 @@ impl GuildSettings {
     /// Check the public request URL (free text searches use YouTube).
     #[must_use]
     pub fn allows(&self, input: &str) -> bool {
+        let input = input.trim();
+        if !input.contains("://") {
+            return self.allows("https://youtube.com");
+        }
         let parsed = reqwest::Url::parse(input);
         let domain = match &parsed {
             Ok(url) if matches!(url.scheme(), "http" | "https") => {
@@ -97,7 +101,7 @@ impl GuildSettings {
                 host
             }
             Ok(_) => return false,
-            Err(_) => "youtube.com",
+            Err(_) => return false,
         };
         let domain = domain.trim_end_matches('.');
         let matches = |rule: &String| {
@@ -287,6 +291,41 @@ impl PlayerManager {
                 && required > 0
                 && player.skip_votes.len() >= required
         })
+    }
+
+    /// Promote an existing queued track without touching the current track.
+    pub fn prioritize_queued(&mut self, guild_id: GuildId, track_id: TrackId) -> bool {
+        let Some(player) = self.players.get_mut(&guild_id) else {
+            return false;
+        };
+        let Some(index) = player.queue.iter().position(|track| track.id == track_id) else {
+            return false;
+        };
+        let track = player.queue.remove(index).expect("queue index was checked");
+        player.queue.push_front(track);
+        true
+    }
+
+    /// Remove an inclusive range of upcoming tracks, with no partial mutation
+    /// if either bound is invalid.
+    pub fn remove_range(&mut self, guild_id: GuildId, from: usize, until: usize) -> Option<usize> {
+        let player = self.players.get_mut(&guild_id)?;
+        if from > until || until >= player.queue.len() {
+            return None;
+        }
+        Some(player.queue.drain(from..=until).count())
+    }
+
+    /// Discard queued tracks before the desired one-based position.
+    pub fn discard_before(&mut self, guild_id: GuildId, position: usize) -> bool {
+        let Some(player) = self.players.get_mut(&guild_id) else {
+            return false;
+        };
+        if position == 0 || position > player.queue.len() {
+            return false;
+        }
+        player.queue.drain(..position - 1);
+        true
     }
 
     /// Removes one queued track by zero-based index without touching the active track.
@@ -503,6 +542,24 @@ mod tests {
         players.set_settings(guild, settings.clone());
         players.clear(guild);
         assert_eq!(players.settings(guild), settings);
+    }
+
+    #[test]
+    fn priority_and_range_edits_preserve_the_current_track() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        for id in 1..=4 {
+            players.enqueue(guild, track(id, "song"));
+        }
+        players.start_next(guild);
+        assert!(players.prioritize_queued(guild, TrackId::new(4)));
+        assert_eq!(players.snapshot(guild).queue[0].id, TrackId::new(4));
+        assert_eq!(players.remove_range(guild, 1, 3), None);
+        assert_eq!(players.remove_range(guild, 1, 2), Some(2));
+        assert_eq!(players.snapshot(guild).now_playing.unwrap().id, TrackId::new(1));
+        assert_eq!(players.snapshot(guild).queue[0].id, TrackId::new(4));
+        assert!(!players.discard_before(guild, 2));
+        assert!(players.discard_before(guild, 1));
     }
 
     #[test]
