@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU16, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::{
@@ -102,6 +102,7 @@ impl HttpSource {
         if self.length != 0 {
             end = end.min(self.length - 1);
         }
+        let started = Instant::now();
         let response = self
             .client
             .get(self.url.clone())
@@ -139,6 +140,14 @@ impl HttpSource {
             .map_err(|_| io::Error::other("media range read failed"))?;
         if data.len() as u64 != expected {
             return Err(io::Error::other("truncated or oversized media range"));
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(250) {
+            tracing::debug!(
+                range_bytes = expected,
+                fetch_ms = elapsed.as_millis() as u64,
+                "media HTTP range download slow"
+            );
         }
         self.cache_start = first;
         self.cache = data;
