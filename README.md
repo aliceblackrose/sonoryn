@@ -19,6 +19,9 @@ Implemented prototype commands:
 - `/repeat` — toggle track repeat; `/loop` retains all loop modes.
 - `/summon` — alias for `/join`.
 - `/version` — show the application version.
+- `/np` — alias for `/nowplaying`.
+- `/autopause` — toggle pausing the next queued track after natural completion; `/resume` continues.
+- `/managesources` — Manage Server permission required; show or edit semicolon-separated domain rules for new song and playlist requests. Deny rules win. An empty allowlist permits any supported source. Existing queue/history entries are unaffected. Settings persist in SQLite.
 - `/pause` and `/resume` — pause/resume frame consumption without blocking Voice Gateway/DAVE processing.
 - `/stop` — cancel playback and clear the guild queue.
 - `/remove <position>` — remove a queued track by its one-based queue position.

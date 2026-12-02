@@ -65,6 +65,78 @@ impl GuildPlayer {
     }
 }
 
+/// Durable settings are separate from the queue so stopping playback preserves them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuildSettings {
+    pub autopause: bool,
+    pub allowed_domains: Vec<String>,
+    pub blocked_domains: Vec<String>,
+}
+
+impl Default for GuildSettings {
+    fn default() -> Self {
+        Self {
+            autopause: false,
+            allowed_domains: vec!["youtube.com".to_owned(), "youtu.be".to_owned()],
+            blocked_domains: Vec::new(),
+        }
+    }
+}
+
+impl GuildSettings {
+    /// Check the public request URL (free text searches use YouTube).
+    #[must_use]
+    pub fn allows(&self, input: &str) -> bool {
+        let parsed = reqwest::Url::parse(input);
+        let domain = match &parsed {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                let Some(host) = url.host_str() else {
+                    return false;
+                };
+                host
+            }
+            Ok(_) => return false,
+            Err(_) => "youtube.com",
+        };
+        let domain = domain.trim_end_matches('.');
+        let matches = |rule: &String| {
+            domain == rule || domain.strip_suffix(rule.as_str()).is_some_and(|prefix| prefix.ends_with('.'))
+        };
+        !self.blocked_domains.iter().any(matches)
+            && (self.allowed_domains.is_empty() || self.allowed_domains.iter().any(matches))
+    }
+}
+
+/// Parse a bounded semicolon-separated domain list. Empty means no rules.
+pub fn parse_domains(input: &str) -> Result<Vec<String>, &'static str> {
+    let mut domains = Vec::new();
+    for raw in input.split(';').map(str::trim).filter(|raw| !raw.is_empty()) {
+        let domain = raw.to_ascii_lowercase();
+        let domain = domain.trim_end_matches('.');
+        if domain.len() > 253
+            || !domain.contains('.')
+            || domain.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        {
+            return Err("Use plain domain names separated by semicolons.");
+        }
+        if !domains.iter().any(|value| value == domain) {
+            domains.push(domain.to_owned());
+        }
+        if domains.len() > 20 {
+            return Err("Use at most 20 domains per list.");
+        }
+    }
+    domains.sort_unstable();
+    Ok(domains)
+}
+
 /// Owns isolated playback state for every guild known to Sonoryn.
 ///
 /// The manager deliberately contains no Discord transport or resolver handles.
@@ -73,6 +145,7 @@ impl GuildPlayer {
 #[derive(Debug, Default)]
 pub struct PlayerManager {
     players: HashMap<GuildId, GuildPlayer>,
+    settings: HashMap<GuildId, GuildSettings>,
     next_track_id: u64,
 }
 
@@ -80,6 +153,24 @@ impl PlayerManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn settings(&self, guild_id: GuildId) -> GuildSettings {
+        self.settings.get(&guild_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_settings(&mut self, guild_id: GuildId, settings: GuildSettings) {
+        if settings == GuildSettings::default() {
+            self.settings.remove(&guild_id);
+        } else {
+            self.settings.insert(guild_id, settings);
+        }
+    }
+
+    #[must_use]
+    pub fn autopause(&self, guild_id: GuildId) -> bool {
+        self.settings.get(&guild_id).is_some_and(|settings| settings.autopause)
     }
 
     /// Returns a detached snapshot so callers do not need to retain a manager lock
@@ -317,7 +408,7 @@ impl PlayerManager {
 
     /// Guilds with durable queue or repeat state.
     pub fn guild_ids(&self) -> impl Iterator<Item = GuildId> + '_ {
-        self.players.keys().copied()
+        self.players.keys().chain(self.settings.keys()).copied()
     }
 
     /// Restore a detached snapshot without changing track IDs or queue order.
@@ -383,6 +474,35 @@ mod tests {
             RequestedBy::new(UserId::new(7)),
             resolved(id, title),
         )
+    }
+
+    #[test]
+    fn source_rules_use_domain_boundaries_and_deny_precedence() {
+        use super::{GuildSettings, parse_domains};
+
+        let settings = GuildSettings {
+            blocked_domains: parse_domains("music.youtube.com").unwrap(),
+            ..GuildSettings::default()
+        };
+        assert!(settings.allows("a song"));
+        assert!(settings.allows("https://www.youtube.com/watch?v=1"));
+        assert!(!settings.allows("https://music.youtube.com/watch?v=1"));
+        assert!(!settings.allows("https://notyoutube.com/watch?v=1"));
+        assert!(!settings.allows("https://youtube.com.evil.test/watch?v=1"));
+        assert!(parse_domains("https://youtube.com").is_err());
+    }
+
+    #[test]
+    fn settings_survive_queue_clear() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        let settings = super::GuildSettings {
+            autopause: true,
+            ..super::GuildSettings::default()
+        };
+        players.set_settings(guild, settings.clone());
+        players.clear(guild);
+        assert_eq!(players.settings(guild), settings);
     }
 
     #[test]

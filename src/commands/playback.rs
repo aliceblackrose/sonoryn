@@ -24,7 +24,7 @@ const ERROR_MESSAGE_LIMIT: usize = 240;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
     commands![
-        play, skip, pause, resume, stop, remove, move_track, queue, nowplaying
+        play, skip, pause, resume, stop, remove, move_track, queue, nowplaying, np
     ]
 }
 
@@ -64,6 +64,10 @@ pub(crate) async fn play(
         }
     };
 
+    if !ctx.data().player_manager.read().await.settings(guild_id).allows(request.input()) {
+        ctx.reply_status("That source is disabled in this server.").await?;
+        return Ok(());
+    }
     ctx.defer_ephemeral().await?;
     let resolved = match ctx.data().resolver.resolve(&request).await {
         Ok(resolved) => resolved,
@@ -116,6 +120,12 @@ pub(crate) async fn play(
 
     let (track, queue_position) = {
         let mut players = ctx.data().player_manager.write().await;
+        let settings = players.settings(guild_id);
+        if !settings.allows(request.input()) || !settings.allows(&resolved.metadata.webpage_url) {
+            drop(players);
+            ctx.reply_status("That source is disabled in this server.").await?;
+            return Ok(());
+        }
         if !players.can_enqueue(guild_id, 1) {
             drop(players);
             ctx.reply_status(QUEUE_CAPACITY_MESSAGE).await?;
@@ -334,6 +344,11 @@ pub(crate) async fn queue(ctx: Context<AppState>) -> Result<()> {
     guild_only
 )]
 pub(crate) async fn nowplaying(ctx: Context<AppState>) -> Result<()> {
+    panel::reply_view(&ctx, panel::View::Player).await
+}
+
+#[command(description = "Show the current track", guild_only)]
+pub(crate) async fn np(ctx: Context<AppState>) -> Result<()> {
     panel::reply_view(&ctx, panel::View::Player).await
 }
 

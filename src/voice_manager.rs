@@ -1248,6 +1248,11 @@ async fn run_voice_worker(
                 active =
                     start_next_playback(guild_id, &players, &resolver, &decoder, volume_percent)
                         .await;
+                if completed && players.read().await.autopause(guild_id)
+                    && let Some(playback) = active.as_mut()
+                {
+                    playback.paused = true;
+                }
             }
             VoiceWorkerInput::IdleTimeout => {
                 idle_deadline = None;

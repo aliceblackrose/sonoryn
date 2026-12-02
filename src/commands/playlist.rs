@@ -65,6 +65,10 @@ pub(crate) async fn playlist(
         }
     };
 
+    if !ctx.data().player_manager.read().await.settings(guild_id).allows(request.input()) {
+        ctx.reply_status("That source is disabled in this server.").await?;
+        return Ok(());
+    }
     ctx.defer_ephemeral().await?;
     let resolved = match ctx.data().resolver.resolve_playlist(&request, limit).await {
         Ok(resolved) => resolved,
@@ -121,6 +125,12 @@ pub(crate) async fn playlist(
     let added = resolved.len();
     let first_position = {
         let mut players = ctx.data().player_manager.write().await;
+        let settings = players.settings(guild_id);
+        if !settings.allows(request.input()) || resolved.iter().any(|track| !settings.allows(&track.metadata.webpage_url)) {
+            drop(players);
+            ctx.reply_status("The playlist contains a source disabled in this server.").await?;
+            return Ok(());
+        }
         if !players.can_enqueue(guild_id, added) {
             drop(players);
             ctx.reply_status(QUEUE_CAPACITY_MESSAGE).await?;

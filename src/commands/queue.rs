@@ -1,10 +1,10 @@
 use std::{collections::HashSet, fmt::Write};
 
 use gloam_commands::prelude::*;
-use gloamwire::model::{ChannelId, GuildId, UserId};
+use gloamwire::model::{ChannelId, GuildId, Permissions, UserId};
 use sonoryn::{
     media::Track,
-    player::{LoopMode, PlayerSnapshot},
+    player::{LoopMode, PlayerSnapshot, parse_domains},
 };
 use tokio::sync::oneshot;
 
@@ -20,7 +20,85 @@ const HISTORY_PREVIEW_LIMIT: usize = 10;
 const TRACK_TITLE_LIMIT: usize = 64;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![shuffle, loop_mode, queue_page, previous, history, clear, repeat, voteskip]
+    commands![shuffle, loop_mode, queue_page, previous, history, clear, repeat, voteskip, autopause, managesources]
+}
+
+#[command(description = "Toggle pausing after each completed song", guild_only)]
+pub(crate) async fn autopause(ctx: Context<AppState>) -> Result<()> {
+    let Some(guild_id) = require_queue_control_context(&ctx).await? else {
+        return Ok(());
+    };
+    let enabled = {
+        let mut players = ctx.data().player_manager.write().await;
+        let mut settings = players.settings(guild_id);
+        settings.autopause = !settings.autopause;
+        let enabled = settings.autopause;
+        players.set_settings(guild_id, settings);
+        enabled
+    };
+    let message = if enabled {
+        "Autopause enabled. The next queued track will wait for /resume after this song finishes."
+    } else {
+        "Autopause disabled. Future tracks will advance automatically."
+    };
+    ctx.reply_status(message).await?;
+    Ok(())
+}
+
+#[command(description = "Manage allowed and blocked source domains", guild_only)]
+pub(crate) async fn managesources(
+    ctx: Context<AppState>,
+    #[description = "Allowed domains, separated by semicolons; empty clears"]
+    #[max_length = 500]
+    allowed: Option<String>,
+    #[description = "Blocked domains, separated by semicolons; empty clears"]
+    #[max_length = 500]
+    blocked: Option<String>,
+) -> Result<()> {
+    let Some(guild_id) = ctx.interaction().guild_id else {
+        return Ok(());
+    };
+    let can_manage = ctx.interaction().member.as_ref()
+        .and_then(|member| member.permissions)
+        .is_some_and(|permissions| permissions.intersects(Permissions::MANAGE_GUILD | Permissions::ADMINISTRATOR));
+    if !can_manage {
+        ctx.reply_status("Manage Server permission is required.").await?;
+        return Ok(());
+    }
+    let allowed = match allowed.as_deref().map(parse_domains).transpose() {
+        Ok(domains) => domains,
+        Err(message) => {
+            ctx.reply_status(message).await?;
+            return Ok(());
+        }
+    };
+    let blocked = match blocked.as_deref().map(parse_domains).transpose() {
+        Ok(domains) => domains,
+        Err(message) => {
+            ctx.reply_status(message).await?;
+            return Ok(());
+        }
+    };
+    let settings = {
+        let mut players = ctx.data().player_manager.write().await;
+        let mut settings = players.settings(guild_id);
+        if let Some(allowed) = allowed {
+            settings.allowed_domains = allowed;
+        }
+        if let Some(blocked) = blocked {
+            settings.blocked_domains = blocked;
+        }
+        players.set_settings(guild_id, settings.clone());
+        settings
+    };
+    let display = |domains: &[String]| {
+        if domains.is_empty() { "none".to_owned() } else { domains.join("; ") }
+    };
+    ctx.reply_status(format!(
+        "Allowed: {} (none = any supported domain)\nBlocked: {}\nBlocked rules take precedence. Applies to newly added tracks and playlists.",
+        display(&settings.allowed_domains), display(&settings.blocked_domains)
+    )).await?;
+    Ok(())
 }
 
 #[command(description = "Clear upcoming tracks without stopping the current song", guild_only)]

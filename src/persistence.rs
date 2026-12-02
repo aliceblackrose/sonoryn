@@ -13,7 +13,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sonoryn::{
     media::{Track, TrackId},
-    player::{LoopMode, PlayerSnapshot},
+    player::{GuildSettings, LoopMode, PlayerSnapshot},
 };
 use tokio::sync::RwLock;
 
@@ -57,6 +57,8 @@ pub(crate) struct GuildState {
     loop_mode: LoopMode,
     history: Vec<Track>,
     voice: Option<VoiceCheckpoint>,
+    #[serde(default)]
+    settings: GuildSettings,
 }
 
 #[derive(Clone)]
@@ -117,6 +119,7 @@ async fn snapshot(state: &AppState, checkpoints: &Checkpoints) -> Vec<GuildState
             loop_mode: players.loop_mode(guild_id),
             history: history.snapshot(guild_id),
             voice: checkpoints.get(&guild_id).map(|entry| entry.checkpoint),
+            settings: players.settings(guild_id),
         })
         .collect()
 }
@@ -127,6 +130,7 @@ pub(crate) async fn restore(state: &AppState, saved: Vec<GuildState>) -> Checkpo
     let mut checkpoints = HashMap::new();
     for saved in saved {
         players.restore(saved.guild_id, saved.player, saved.loop_mode);
+        players.set_settings(saved.guild_id, saved.settings);
         for track in saved.history {
             players.reserve_track_id(track.id);
             history.push(saved.guild_id, track);
@@ -291,6 +295,7 @@ mod tests {
                 queue: vec![track(2), track(3)],
             },
             loop_mode: LoopMode::Queue,
+            settings: GuildSettings { autopause: true, ..GuildSettings::default() },
             history: vec![track(4)],
             voice: Some(VoiceCheckpoint {
                 channel_id: ChannelId::new(8),
@@ -310,6 +315,7 @@ mod tests {
         assert_eq!(loaded.player.queue, vec![track(2), track(3)]);
         assert_eq!(loaded.history, vec![track(4)]);
         assert_eq!(loaded.loop_mode, LoopMode::Queue);
+        assert!(loaded.settings.autopause);
         let voice = loaded.voice.expect("voice");
         assert_eq!(voice.position_millis, 45_000);
         assert!(voice.paused);

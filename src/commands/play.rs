@@ -97,6 +97,9 @@ pub(super) async fn enqueue_card(
         Ok(request) => request,
         Err(message) => return notice(message.to_owned()),
     };
+    if !state.player_manager.read().await.settings(guild_id).allows(request.input()) {
+        return notice("That source is disabled in this server.".to_owned());
+    }
     let resolved = match state.resolver.resolve(&request).await {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -131,6 +134,10 @@ pub(super) async fn enqueue_card(
     }
     let (track, queue_position) = {
         let mut players = state.player_manager.write().await;
+        let settings = players.settings(guild_id);
+        if !settings.allows(request.input()) || !settings.allows(&resolved.metadata.webpage_url) {
+            return notice("That source is disabled in this server.".to_owned());
+        }
         if !players.can_enqueue(guild_id, 1) {
             return notice(QUEUE_CAPACITY_MESSAGE.to_owned());
         }

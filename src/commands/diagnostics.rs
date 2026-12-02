@@ -85,10 +85,10 @@ pub(crate) async fn help(ctx: Context<AppState>) -> Result<()> {
         "Join a voice channel and use `/play` to search for a song or paste a URL.",
     );
     embed.fields = vec![
-        ui::section("Listen", "`/play` · `/nowplaying`"),
+        ui::section("Listen", "`/play` · `/nowplaying` · `/np`"),
         ui::section(
             "Playback",
-            "`/pause` · `/resume` · `/skip` · `/voteskip` · `/previous` · `/stop` · `/seek` · `/volume`",
+            "`/pause` · `/resume` · `/skip` · `/voteskip` · `/previous` · `/stop` · `/seek` · `/volume` · `/autopause`",
         ),
         ui::section(
             "Queue",
@@ -96,7 +96,7 @@ pub(crate) async fn help(ctx: Context<AppState>) -> Result<()> {
         ),
         ui::section(
             "Voice and status",
-            "`/join` · `/summon` · `/leave` · `/voice` · `/ping` · `/health` · `/version`",
+            "`/join` · `/summon` · `/leave` · `/voice` · `/ping` · `/health` · `/version` · `/managesources`",
         ),
     ];
     ctx.reply_ephemeral_embed(embed).await?;
