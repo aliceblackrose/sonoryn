@@ -20,7 +20,7 @@ Play music from YouTube URLs or search queries, manage per-server queues through
 - **Discord DAVE voice encryption:** voice transport through [Gloamwire](https://github.com/aliceblackrose/gloamwire) with a native libdave adapter.
 - **YouTube playback:** single-video links, YouTube Music watch URLs, and free-text search with slash-command autocomplete, powered by Strawcore.
 - **Interactive music player:** private button-driven dashboard with artwork, playback controls, queue pagination, history, repeat, and volume presets.
-- **Per-server playback:** independent guild queues, automatic voice join, shuffle, repeat, seeking, and track reordering.
+- **Per-server playback:** independent guild queues, automatic voice join, shuffle, repeat, seeking, track reordering, and experimental gapless transitions.
 - **Persistent playback:** bundled SQLite stores queue and playback state and supports restart recovery.
 - **Automatic idle disconnect:** leaves voice after five minutes with no active track and an empty queue.
 - **Self-hosted deployment:** Linux installer and updater, configurable logging, and no separate database server.
@@ -244,6 +244,12 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
 ```
 
 A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
+
+### Gapless track transitions (experimental)
+
+For tracks with a known duration, Sonoryn prepares the next track within the last 25 seconds of playback. If its first encoded frame is ready at natural completion, the voice worker retains its speaking state and 20 ms frame clock instead of flushing silence. Queue and repeat changes are revalidated against the actual next track; playback controls invalidate speculative audio. Failed or unavailable preparation falls back to normal playback.
+
+Look-ahead is bounded to one upcoming track per guild and four globally. Unknown-duration tracks, slow media sources, and independently encoded track boundaries may still have audible gaps. This is not sample-accurate album gapless playback or crossfade.
 
 ### Native audio and DAVE
 
