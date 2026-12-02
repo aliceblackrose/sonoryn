@@ -1,60 +1,230 @@
 # Sonoryn
 
-Sonoryn is a Rust Discord music bot built directly on [Gloamwire](https://github.com/aliceblackrose/gloamwire) for Discord Gateway, REST, and voice transport, with [gloam-macro-commands](https://github.com/aliceblackrose/gloam-macro-commands) providing the slash-command layer.
+**A self-hosted Discord music bot written in Rust, with native audio streaming and DAVE voice encryption.**
 
-The project is intentionally protocol-first. Sonoryn does not introduce a second Discord transport abstraction: Discord lifecycle, REST, voice transport, and protocol behavior stay in Gloamwire; command declaration and dispatch stay in `gloam-commands`; Sonoryn owns music-specific state, playback, queueing, source resolution, and user experience.
+Play music from YouTube URLs or search queries, manage per-server queues through slash commands and an interactive player, and recover playback after restarts. Sonoryn processes audio in-process, without requiring FFmpeg, Lavalink, or a separate media extractor executable.
 
-## Status
+[![CI](https://github.com/aliceblackrose/sonoryn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aliceblackrose/sonoryn/actions/workflows/ci.yml)
+![Rust 1.98](https://img.shields.io/badge/Rust-1.98-orange)
+![DAVE](https://img.shields.io/badge/Discord-DAVE-5865F2)
+![Status](https://img.shields.io/badge/status-working%20prototype-yellow)
 
-**Working-prototype stage.**
+[Features](#features) · [Quick start](#quick-start) · [Commands](#commands) · [Architecture](#architecture) · [Roadmap](ROADMAP.md)
 
-The prototype owns the Discord Gateway loop, joins normal voice channels through Gloamwire's DAVE voice session, resolves YouTube URLs/free-text searches with Strawcore, transcodes media to 48 kHz stereo 20 ms Opus frames using an in-process Rust audio pipeline, and sends those frames through Gloamwire's DAVE → RTP → transport-encryption path. Connected guild voice workers automatically disconnect after five minutes with no active track and an empty queue; paused playback remains active and is not considered idle.
+> [!IMPORTANT]
+> Sonoryn is a **working development prototype**, not a production-ready music service. Native DAVE interoperability, source compatibility, and playback reliability still need broader validation. License selection is pending; see [License](#license).
 
-Implemented prototype commands:
+## Features
 
-- `/play <query>` — resolve and enqueue a URL or search query and automatically join the invoker's voice channel.
-- `/skip` — cancel the current decoder and advance the FIFO queue.
-- `/pause` and `/resume` — pause/resume frame consumption without blocking Voice Gateway/DAVE processing.
-- `/stop` — cancel playback and clear the guild queue.
-- `/remove <position>` — remove a queued track by its one-based queue position.
-- `/move <from> <to>` — reorder queued tracks without touching the current track.
-- `/queue` — inspect the current and queued tracks.
-- `/nowplaying` — open the interactive player for the active track.
-- `/player` — open the private, button-driven music dashboard.
-- `/join` and `/leave` — explicitly manage the guild voice session.
-- `/health` — report the native resolver and audio pipeline.
-- `/ping` and `/voice` — basic Gateway/voice-state diagnostics.
+- **Native Rust audio:** in-process decoding, resampling, volume control, and Opus encoding. No external audio transcoder or encoder.
+- **Discord DAVE voice encryption:** voice transport through [Gloamwire](https://github.com/aliceblackrose/gloamwire) with a native libdave adapter.
+- **YouTube playback:** single-video links, YouTube Music watch URLs, and free-text search with slash-command autocomplete, powered by Strawcore.
+- **Interactive music player:** private button-driven dashboard with artwork, playback controls, queue pagination, history, repeat, and volume presets.
+- **Per-server playback:** independent guild queues, automatic voice join, shuffle, repeat, seeking, and track reordering.
+- **Persistent playback:** bundled SQLite stores queue and playback state and supports restart recovery.
+- **Automatic idle disconnect:** leaves voice after five minutes with no active track and an empty queue.
+- **Self-hosted deployment:** Linux installer and updater, configurable logging, and no separate database server.
 
-Queue-mutating commands use the same authoritative same-voice-channel check as playback controls. Their positions refer only to the queued entries shown under `Queue:`; the current track is not position 1.
+## Quick start
 
-The remaining roadmap work is reliability, richer controls, persistence, sharding, and real-world Discord validation/hardening; the current target is a development prototype, not a production music service.
+### Prerequisites
 
-### Interactive player
+- A Discord application and bot created in the [Discord Developer Portal](https://discord.com/developers/applications).
+- Install the bot in your test server with the `bot` and `applications.commands` scopes and appropriate channel permissions, including Connect and Speak in the target voice channel.
+- Rust 1.98 (selected by `rust-toolchain.toml`), Git, a C/C++ toolchain, CMake, pkg-config, and OpenSSL 3 development headers.
+- Network access to Discord, supported media sources, and the pinned Git dependencies.
 
-Open `/player` once, or use **Open player** after adding a track. The panel provides:
+Keep your Discord bot token private. Never commit it to the repository or include it in a bug report.
 
-- **Add track** opens a Discord form for a song name or URL, sharing the same resolution and voice-join path as `/play`.
-- **Previous**, **Pause**, **Resume**, **Skip**, and **Restart track** operate on the current guild player.
-- **Queue** browses pages with Earlier, Later, and Refresh; pages are clamped if the queue shrinks.
-- **Shuffle**, **Repeat** (Off → Track → Queue), **History**, and **Mixer** (mute or 25/50/75/100% presets) are available without another command.
-- The Player tab shows track artwork, duration, source, requester, upcoming track, and repeat mode. **Open source** opens its public URL.
+### Option A: Linux installer
 
-Panels are ephemeral and refresh on interaction, not continuously. Playback and queue changes require the same voice channel as the bot; browsing does not. Controls always act on the live guild player, not a historical track shown on an old message. Destructive stop/clear remains an explicit slash command. Slash commands continue to work.
+Clone the repository and run the included installer as a normal user (not with sudo):
 
-The interactive UI uses Gloamwire's message-button API from [PR #47](https://github.com/aliceblackrose/gloamwire/pull/47). Keep the shared Gloamwire dependency on the same source as `gloam-commands`; update the Git dependency if building with an older local lockfile.
+```bash
+git clone https://github.com/aliceblackrose/sonoryn.git
+cd sonoryn
+bash install.sh
+```
 
-## Design rules
+The installer builds Sonoryn from source and installs a launcher under `~/.local/bin`. It supports apt, dnf, and pacman for system dependencies; use `bash install.sh --skip-deps` if the prerequisites are already installed.
 
-- Rust 1.98, Edition 2024.
-- Slash commands only; no prefix-command parser.
-- One Gloamwire version throughout the dependency graph.
-- Sonoryn owns its Gateway loop instead of using `Framework::run()`, because music requires `GUILD_VOICE_STATES` and outbound voice-state updates.
-- Per-guild playback runs as an actor/task with explicit commands rather than shared mutable playback state scattered across command handlers.
-- Source resolution, decoding, DAVE media protection, RTP transport, and queue policy remain separate layers.
-- No bespoke cryptography in Sonoryn. The application-owned adapter delegates MLS and media cryptography to native libdave; Gloamwire owns voice framing and transport.
-- Direct/signed media URLs are ephemeral and never stored in queue state.
+Edit the configuration file created by the installer:
 
-## Prototype data flow
+```bash
+nano "${XDG_CONFIG_HOME:-$HOME/.config}/sonoryn/.env"
+```
+
+Set `DISCORD_TOKEN` and optionally `SONORYN_DEV_GUILD_ID`, then start the bot:
+
+```bash
+~/.local/bin/sonoryn
+```
+
+Add `~/.local/bin` to your PATH if you want to launch it using just `sonoryn`.
+
+To update an existing installation, fetch the latest source and run:
+
+```bash
+git pull --ff-only
+bash update.sh
+```
+
+The updater builds before replacing the installed executable, preserves the configuration, and saves the previous binary. It restarts an already-active user service named `sonoryn.service` if present; it does not create a service or start a stopped one. Use `--no-restart` to update without an automatic restart. Both scripts accept `SONORYN_REF` to select a different source branch.
+
+### Option B: Run from source
+
+```bash
+git clone https://github.com/aliceblackrose/sonoryn.git
+cd sonoryn
+cp .env.example .env
+chmod 600 .env
+```
+
+Edit `.env` with your own configuration, using the example below:
+
+```bash
+DISCORD_TOKEN="your-bot-token"
+SONORYN_DEV_GUILD_ID="your-test-server-id"
+RUST_LOG="sonoryn=info,gloamwire=info,gloam_commands=info"
+```
+
+Sonoryn reads environment variables, not dotenv files directly. In Bash, load your trusted local configuration before running Cargo:
+
+```bash
+set -a
+source .env
+set +a
+cargo run
+```
+
+### Start listening
+
+Join a normal Discord voice channel and try:
+
+```text
+/health
+/play never gonna give you up
+/player
+/queue
+/pause
+/resume
+/skip
+/stop
+/leave
+```
+
+Only resolve and play content you are authorized to use. Access to upstream media is not guaranteed.
+
+## Interactive player
+
+Run `/player`, or select **Open player** after adding a track, to open the ephemeral music dashboard.
+
+| Panel | Controls |
+| --- | --- |
+| Player | Artwork, duration, source, requester, upcoming track, repeat mode, and **Open source** |
+| Playback | Add track, Previous, Pause, Resume, Skip, Restart track |
+| Queue | Paginated track list with Earlier, Later, Refresh, and Shuffle |
+| History | Recent playback history |
+| Mixer | Mute and 25/50/75/100% volume presets |
+
+**Add track** opens a Discord form for a song name or URL. **Repeat** cycles through Off, Track, and Queue. Panels refresh on interaction, not continuously, and always act on the live guild player rather than an older track shown in a message.
+
+Browsing does not require the same voice channel, but playback and queue mutations do. Destructive stop/clear remains an explicit slash command.
+
+## Commands
+
+Sonoryn uses slash commands exclusively. No prefix-command parser is required.
+
+| Command | Description |
+| --- | --- |
+| `/play <query>` | Search for a track or add a URL; automatically join your voice channel |
+| `/player` | Open the interactive music dashboard |
+| `/nowplaying` | Open the player for the active track |
+| `/pause` / `/resume` | Pause or resume playback |
+| `/skip` | Skip the current track |
+| `/previous` | Return to the previous track |
+| `/seek <position>` | Seek using seconds, M:SS, or H:MM:SS (for supported media) |
+| `/volume` | Set playback volume from 0 to 100% |
+| `/stop` | Stop playback and clear the queue |
+| `/queue` | Inspect current and upcoming tracks |
+| `/queue-page` | Browse a page of queued tracks |
+| `/remove <position>` | Remove a queued track |
+| `/move <from> <to>` | Reorder queued tracks |
+| `/shuffle` | Shuffle queued tracks |
+| `/loop` | Show or change repeat mode: off, track, or queue |
+| `/history` | Show recent playback history |
+| `/playlist` | Bounded playlist command; expansion is currently unsupported by the resolver |
+| `/join` / `/leave` | Connect to or disconnect from voice |
+| `/help` | Explore music commands |
+| `/health` | Report the runtime backend (does not probe upstream media) |
+| `/ping` / `/voice` | Gateway and voice-state diagnostics |
+
+Queue positions are one-based and refer only to the queued entries under **Queue**. The currently playing track is not position 1.
+
+## Supported media and project status
+
+| Capability | Current support |
+| --- | --- |
+| YouTube watch, Shorts, and YouTube Music watch URLs | Supported for resolution |
+| Free-text track search | Supported |
+| YouTube playlist expansion | Not supported by the current extractor |
+| Non-YouTube sources | Not supported |
+| Live URLs | Recognized; live playback needs broader validation |
+| Seeking and HLS playback | Limited by media format and source compatibility |
+| Production deployment and sharding | Not ready |
+
+Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
+
+## Configuration
+
+| Environment variable | Purpose |
+| --- | --- |
+| `DISCORD_TOKEN` | Required Discord bot token |
+| `SONORYN_DEV_GUILD_ID` | Optional development guild for fast guild-scoped slash-command registration; omit for global registration |
+| `RUST_LOG` | Logging filter; example: `sonoryn=info,gloamwire=info,gloam_commands=info` |
+| `SONORYN_DATABASE_PATH` | Override the default SQLite database location |
+| `SONORYN_RESOLVER_IPV4_ONLY` | Set to `1` to restrict resolver and native media HTTP connections to IPv4 |
+
+The default database location is `$XDG_STATE_HOME/sonoryn/sonoryn.sqlite3`, falling back to `$HOME/.local/state/sonoryn/sonoryn.sqlite3`.
+
+The resolver normally uses system address-family selection. The IPv4-only option can help diagnose broken or incorrectly geolocated IPv6 connectivity; it does not alter host networking or Discord transport, and it does not guarantee media availability. Contact your hosting provider about incorrect IP geolocation.
+
+### Persistent playback and restart recovery
+
+Every two seconds, Sonoryn checkpoints the queue, current track, playback history, repeat mode, voice channel, volume, pause state, and latest playback position. SIGTERM (including a systemd restart) and Ctrl-C trigger a final checkpoint.
+
+At startup, a saved nonempty session reconnects once its guild is available if another user is present in the saved voice channel. Otherwise, the queue and current track remain available for a manual join. `/leave` removes voice recovery state and clears playback; `/stop` clears playback without starting another song on restart.
+
+Restart recovery establishes a fresh voice connection, resolves a fresh media URL, and seeks to the saved position. Live transport, encryption, and decoder state are not preserved. Expect a short interruption and potentially a few seconds of replay after an abrupt crash.
+
+Persistent data includes track requests and Discord user/channel IDs, not bot tokens or temporary voice/media credentials. Keep the database private; back it up using SQLite's backup mechanism or copy it while the bot is stopped.
+
+### Runtime capacity
+
+| Resource | Fixed default |
+| --- | ---: |
+| Outstanding tracks per guild (including the current track) | 250 |
+| Outstanding tracks across all guilds | 10,000 |
+| Simultaneous pending or established voice sessions | 64 |
+
+Playlist additions are all-or-nothing at capacity, and history replay is subject to the same queue limits. Existing oversized saved queues can drain but cannot grow until capacity is available. These are admission safeguards, not guarantees of host capacity.
+
+An idle voice worker disconnects after five minutes without an active track or queued entries; paused playback is considered active. New queued work at the timeout boundary is rechecked before disconnecting.
+
+## Architecture
+
+Sonoryn is intentionally **protocol-first**. It does not introduce a second Discord transport abstraction:
+
+| Component | Responsibility |
+| --- | --- |
+| [Gloamwire](https://github.com/aliceblackrose/gloamwire) | Discord Gateway, REST, voice framing and transport |
+| [gloam-macro-commands](https://github.com/aliceblackrose/gloam-macro-commands) | Slash-command declaration and dispatch |
+| [Strawcore](https://git.sulkta.com/Sulkta-OSS/strawcore) | Native track metadata and media URL resolution |
+| Symphonia, Rubato, opus-pure, m3u8-rs | In-process decoding, resampling, encoding, and HLS parsing |
+| [libdave-rs](https://github.com/mineygg/libdave-rs) / libdave | MLS and DAVE media cryptography |
+| Sonoryn | Playback, queue policy, source coordination, persistence, and user experience |
+
+### Playback pipeline
 
 ```text
 /play <query>
@@ -73,88 +243,53 @@ The interactive UI uses Gloamwire's message-button API from [PR #47](https://git
                   └─ DAVE → RTP → transport AEAD → Discord UDP
 ```
 
-The decoder task communicates with the voice worker through a two-frame bounded channel. This keeps the decoder backpressured while the voice worker continues polling Voice Gateway heartbeats and DAVE events.
+A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
 
-## Requirements
+### Native audio and DAVE
 
-Install:
+All builds use the same native Rust audio implementation. The empty `native-audio` Cargo feature remains for compatibility with older build commands. Volume is applied in-process before Opus encoding without restarting playback.
 
-- Rust 1.98 (the included `rust-toolchain.toml` selects it);
-- a C/C++ toolchain, CMake, pkg-config, and OpenSSL 3 development headers for the DAVE adapter;
-- a Discord application/bot with access to the target guild and permission to connect/speak in the target voice channel.
+Sonoryn uses Gloamwire's backend-neutral DAVE interface with a pinned `libdave-rs` adapter to native libdave. Voice joins require DAVE protocol version 1 or higher and wait for an encryption ratchet before playback begins. Sonoryn does not implement bespoke cryptography, and the previous bundled Davey backend is no longer used.
 
-Strawcore is linked into the application; no separate media extractor executable is required. Native resolution supports YouTube watch, short, live and YouTube Music watch URLs, as well as free-text search. Non-YouTube sources are currently unsupported.
+The native backend migration remains experimental pending dependency review, CI, and real-world Discord voice interoperability testing.
 
-Configure:
+### Design principles
 
-```text
-DISCORD_TOKEN=...
-SONORYN_DEV_GUILD_ID=...   # strongly recommended during development
-RUST_LOG=sonoryn=info,gloamwire=info,gloam_commands=info
-```
+- Rust 1.98, Edition 2024.
+- Own the Gateway loop rather than using `Framework::run()`, because music requires `GUILD_VOICE_STATES` and outbound voice-state updates.
+- One Gloamwire package identity across the dependency graph. Keep the Gloamwire source and revision aligned with `gloam-commands` when updating dependencies.
+- Per-guild playback actors/tasks with explicit commands rather than scattered shared mutable playback state.
+- Separate source resolution, decoding, DAVE media protection, RTP transport, and queue policy.
+- Never persist ephemeral signed media URLs.
+- Pin Git dependencies, including Strawcore (currently revision `b231c84d9a`). The interactive UI uses the message-button API introduced in [Gloamwire PR #47](https://github.com/aliceblackrose/gloamwire/pull/47); update stale local dependency locks as necessary.
 
-`SONORYN_DEV_GUILD_ID` makes slash-command registration guild-scoped so changes appear quickly. Without it, Sonoryn registers commands globally.
-
-## Native audio
-
-Sonoryn uses Symphonia, opus-pure, Rubato and m3u8-rs for all audio processing. No external audio transcoder or encoder is required. Volume is applied in-process before encoding without restarting playback. All builds use this same implementation; the empty `native-audio` feature is retained only for older build commands.
-
-Direct sources require validated HTTP range responses. Segmented playback currently supports a limited subset of unencrypted fragmented MP4 HLS. Seeking, live playback and codec compatibility still need broader validation; see [native audio migration](docs/NATIVE_AUDIO.md).
-
-The Linux installer and updater build the native implementation with ordinary Cargo commands. To test a development branch, set `SONORYN_REF` to its name when invoking the corresponding script.
-
-## Run the prototype
+## Development
 
 ```bash
-cargo run
+cargo fmt --all --check
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo doc --no-deps
+bash -n install.sh && bash -n update.sh
 ```
 
-Strawcore is pinned to upstream revision `b231c84d9a`. Its synchronous extraction API runs on a bounded blocking worker pool. YouTube playlist expansion is currently unsupported; single-video URLs and searches remain supported. Only resolve and play content you are authorized to use. Access to upstream media is not guaranteed.
+The [CI workflow](.github/workflows/ci.yml) also checks that the dependency graph resolves exactly one Gloamwire package identity.
 
-Then join a normal voice channel and use, for example:
+Further documentation:
 
-```text
-/health
-/play never gonna give you up
-/play https://www.youtube.com/watch?v=dQw4w9WgXcQ
-/queue
-/move 2 1
-/remove 2
-/pause
-/resume
-/skip
-/stop
-/leave
-```
+- [Architecture and runtime ownership](docs/ARCHITECTURE.md)
+- [Native audio migration and format coverage](docs/NATIVE_AUDIO.md)
+- [Implementation audit](docs/AUDIT.md)
+- [Development roadmap](ROADMAP.md)
 
-Sonoryn resolves direct media immediately before decoding. A queued track therefore stores its public source locator and metadata, not a short-lived CDN URL. When the player becomes idle, Sonoryn keeps the voice session warm for five minutes before disconnecting automatically; new queued work arriving at the timeout boundary is rechecked before the disconnect is allowed to proceed.
+## Roadmap
 
-## Architecture
+Core music playback, interactive controls, and playback checkpointing are implemented at prototype level. Remaining work includes reliability, voice reconnection, broader source and codec compatibility, playlist expansion, sharding, durable guild settings, deployment tooling, and live Discord validation.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for runtime ownership and data flow, and [`ROADMAP.md`](ROADMAP.md) for implementation phases.
+See the [full roadmap](ROADMAP.md) for phased milestones. Report reproducible problems or discuss proposed improvements in [GitHub Issues](https://github.com/aliceblackrose/sonoryn/issues). Include the commit, platform, command, and relevant redacted logs.
 
 ## License
 
-License selection is pending. Strawcore 0.1 is GPL-3.0-or-later; review the resulting combined-work distribution obligations before distributing a Sonoryn binary. This migration does not select a license for Sonoryn.
+License selection is pending. Public source availability does not constitute an open-source license for Sonoryn.
 
-## Persistent playback and restart recovery
-
-Sonoryn keeps a SQLite database under `$XDG_STATE_HOME/sonoryn/sonoryn.sqlite3` (default: `$HOME/.local/state/sonoryn/sonoryn.sqlite3`). Override it with `SONORYN_DATABASE_PATH` if needed. SQLite is bundled; no database server is required.
-
-Every two seconds, queue order, current track, playback history, repeat mode, channel, volume, pause state and the latest playback position are checkpointed. SIGTERM (including systemd restart) and Ctrl-C trigger a final checkpoint. On startup, a saved nonempty session reconnects after its guild becomes available if another user is present in the saved voice channel. Otherwise the queue and current track remain available for a manual join. An explicit `/leave` removes the voice recovery state and clears playback; `/stop` clears playback without starting another song on restart.
-
-A restart cannot preserve live Discord voice transport, encryption, or decoder state. Sonoryn establishes a fresh voice connection, resolves a fresh media URL and seeks to the saved position. Expect a short audio interruption and potentially a few seconds of replay after an abrupt crash. Persistent data includes track requests and Discord user/channel IDs, not bot tokens or temporary voice/media credentials. Keep the database private and back it up using SQLite's backup mechanism (or copy it while the bot is stopped).
-
-### DAVE backend migration
-
-Sonoryn pins Gloamwire to the same Git revision as `gloam-commands` and uses its backend-neutral DAVE interface. The application supplies a pinned `libdave-rs` adapter to Discord's native libdave; it requires a C++ toolchain, pkg-config, and OpenSSL 3 development headers. Voice joins require DAVE protocol version 1 or higher and wait for an encryption ratchet before starting playback. The old bundled Davey feature is not used. When upgrading the command framework, update both Git revisions together to preserve a single Gloamwire package identity.
-
-This migration is experimental pending native dependency review, CI, and live Discord voice interoperability testing; do not deploy the draft as a production build.
-
-### Resolver network configuration
-
-By default, the HTTP resolver uses the system's normal address-family selection. If your hosting provider has broken or incorrectly geolocated IPv6 connectivity, set `SONORYN_RESOLVER_IPV4_ONLY=1` in the existing Sonoryn environment file and restart. This restricts Strawcore's HTTP client and native audio input connections to IPv4; it does not alter host networking or Discord transport. Contact your provider about incorrect IP geolocation. This setting does not guarantee media availability.
-
-### Runtime capacity limits
-
-Sonoryn admits up to 250 outstanding tracks per guild (including the currently playing track), 10,000 across all guilds, and 64 simultaneous pending or established voice sessions. These are fixed defaults in the source. Playlist additions are all-or-nothing at capacity, and history replay is subject to the same queue limits. Existing saved queues are not truncated; oversized queues can drain normally but cannot grow until capacity is available. These limits are admission safeguards, not a guarantee of host capacity.
+Strawcore 0.1 is GPL-3.0-or-later; review the resulting combined-work distribution obligations before distributing a Sonoryn binary. The native audio and DAVE migrations do not select a license for Sonoryn.
