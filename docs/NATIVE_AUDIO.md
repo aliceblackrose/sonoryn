@@ -8,7 +8,15 @@ dependencies.
 
 - Symphonia demultiplexes WebM and MP4; supported audio is decoded, normalized,
   resampled with Rubato, and encoded as 48 kHz stereo, 20 ms Opus by opus-pure.
-- The HTTPS source uses validated range responses and a 256 KiB cache.
+- The HTTPS source uses validated 256 KiB range responses. Once 32 KiB
+  of the current range has been consumed, a bounded background worker
+  prepares the next range. Each source holds at most one speculative
+  range, with up to 16 concurrent background range requests process-wide.
+  Seek mismatches discard stale results; speculative HTTP failures are
+  isolated from active playback until the corresponding range is needed.
+- The 48 kHz PCM path processes contiguous spans and batches seek discard;
+  resampling uses reusable output buffers and zero-padded input buffers.
+  The original 48 kHz stereo, 20 ms Opus output and live gain are retained.
 - Up to 64 blocking decoder workers are admitted; dropping playback closes
   its channel and signals cancellation. An in-flight HTTP read may finish
   before the worker exits.
