@@ -42,7 +42,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_VOICE_SESSIONS: usize = 64;
 const VOICE_COMMAND_CAPACITY: usize = 16;
 const VOICE_EVENT_CAPACITY: usize = 64;
-const DECODER_FRAME_CAPACITY: usize = 2;
+// 200 ms of encoded audio; bounded to avoid buffering entire tracks.
+const DECODER_FRAME_CAPACITY: usize = 10;
 const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 const MAX_DECODER_RECOVERY_ATTEMPTS: u8 = 2;
 const DECODER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -656,6 +657,9 @@ struct ActivePlayback {
     recovery_attempts: u8,
     sent_audio: bool,
     live_volume: LiveVolume,
+    started_at: Instant,
+    last_frame_sent_at: Option<Instant>,
+    last_gap_log_at: Option<Instant>,
 }
 
 impl ActivePlayback {
@@ -690,6 +694,9 @@ impl ActivePlayback {
             recovery_attempts: 0,
             sent_audio: false,
             live_volume,
+            started_at: Instant::now(),
+            last_frame_sent_at: None,
+            last_gap_log_at: None,
         }
     }
 
@@ -1084,6 +1091,7 @@ async fn run_voice_worker(
                         Some(playback) => {
                             playback.paused = false;
                             playback.pacer = VoiceFramePacer::default();
+                            playback.last_frame_sent_at = None;
                             PlaybackControlResult::Accepted
                         }
                         None => PlaybackControlResult::NothingPlaying,
@@ -1135,21 +1143,44 @@ async fn run_voice_worker(
                     playback.speaking = true;
                 }
                 playback.pacer.wait_for_next_frame().await;
-                let frame = match frame.as_voice_frame() {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        break VoiceWorkerStopReason::VoiceFailed(error.to_string());
-                    }
-                };
+                if let Err(error) = frame.as_voice_frame() {
+                    break VoiceWorkerStopReason::VoiceFailed(error.to_string());
+                }
+                let duration = frame.duration();
                 if let Err(error) = voice_commands
                     .send(VoiceCommand::SendOpus {
-                        payload: frame.payload().to_vec(),
-                        duration: frame.duration(),
+                        payload: frame.into_payload(),
+                        duration,
                     })
                     .await
                 {
                     break VoiceWorkerStopReason::VoiceFailed(error.to_string());
                 }
+                let now = Instant::now();
+                if !playback.sent_audio {
+                    info!(
+                        guild_id = guild_id.get(),
+                        startup_ms = playback.started_at.elapsed().as_millis() as u64,
+                        "first audio frame submitted to voice driver"
+                    );
+                }
+                if let Some(previous) = playback.last_frame_sent_at {
+                    let gap = now.duration_since(previous);
+                    if gap > Duration::from_millis(60)
+                        && playback.last_gap_log_at.is_none_or(|last| {
+                            now.duration_since(last) >= Duration::from_secs(10)
+                        })
+                    {
+                        warn!(
+                            guild_id = guild_id.get(),
+                            gap_ms = gap.as_millis() as u64,
+                            queued_decoder_events = playback.events.len(),
+                            "audio frame submission delayed"
+                        );
+                        playback.last_gap_log_at = Some(now);
+                    }
+                }
+                playback.last_frame_sent_at = Some(now);
                 playback.position = playback.position.saturating_add(OPUS_FRAME_DURATION);
                 playback.sent_audio = true;
             }
