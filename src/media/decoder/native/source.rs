@@ -124,19 +124,7 @@ impl HttpSource {
         if self.request.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::other("media read cancelled"));
         }
-        let mut result = None;
-        if let Some(mut pending) = self.read_ahead.take() {
-            let receiver = pending.receiver.get_mut().expect("read-ahead receiver");
-            if pending.start == start {
-                // The network request normally completes while the current
-                // range is still being decoded.
-                result = receiver.recv().ok();
-            } else if matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                // Random demuxer seeks must not spawn unbounded work. Retain
-                // the single outstanding request until it completes.
-                self.read_ahead = Some(pending);
-            }
-        }
+        let result = take_read_ahead(&mut self.read_ahead, start);
         let (chunk, code) = match result {
             // A transient speculative failure may be retried on demand.
             Some((Err(_), 0)) | None => self.request.fetch(start, self.length),
@@ -264,6 +252,29 @@ impl RangeRequest {
     }
 }
 
+fn take_read_ahead(pending: &mut Option<ReadAhead>, start: u64) -> Option<FetchResult> {
+    let mut request = pending.take()?;
+    let receiver = request.receiver.get_mut().expect("read-ahead receiver");
+    if request.start == start {
+        let started = Instant::now();
+        let result = receiver.recv().ok();
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(50) {
+            tracing::debug!(
+                wait_ms = elapsed.as_millis() as u64,
+                "media read-ahead not ready"
+            );
+        }
+        return result;
+    }
+    // Discard stale completed results, but retain an in-flight request so
+    // rapid random seeks cannot spawn unbounded speculative requests.
+    if matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        *pending = Some(request);
+    }
+    None
+}
+
 fn read_ahead_start(cache_start: u64, cache_len: u64, position: u64, total: u64) -> Option<u64> {
     let end = cache_start.checked_add(cache_len)?;
     if cache_len == 0 || position < cache_start || position > end || end >= total {
@@ -325,7 +336,56 @@ impl MediaSource for HttpSource {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHUNK, READ_AHEAD_THRESHOLD, parse_range, read_ahead_start};
+    use std::{
+        io,
+        sync::{Mutex, mpsc},
+    };
+
+    use super::{
+        CHUNK, READ_AHEAD_THRESHOLD, RangeChunk, ReadAhead, parse_range, read_ahead_start,
+        take_read_ahead,
+    };
+
+    #[test]
+    fn matching_prefetch_is_consumed_without_losing_data() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        assert!(
+            sender
+                .send((
+                    Ok(RangeChunk {
+                        start: CHUNK,
+                        total: CHUNK * 3,
+                        data: vec![1, 2, 3],
+                    }),
+                    0,
+                ))
+                .is_ok()
+        );
+        let mut pending = Some(ReadAhead {
+            start: CHUNK,
+            receiver: Mutex::new(receiver),
+        });
+        let (result, status) = take_read_ahead(&mut pending, CHUNK).expect("matching range");
+        let chunk = result.expect("successful range");
+        assert_eq!(chunk.start, CHUNK);
+        assert_eq!(chunk.data, vec![1, 2, 3]);
+        assert_eq!(status, 0);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn stale_request_does_not_publish_its_http_error() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut pending = Some(ReadAhead {
+            start: CHUNK,
+            receiver: Mutex::new(receiver),
+        });
+        assert!(take_read_ahead(&mut pending, CHUNK * 2).is_none());
+        assert!(pending.is_some());
+        assert!(sender.send((Err(io::Error::other("refused")), 403)).is_ok());
+        assert!(take_read_ahead(&mut pending, CHUNK * 2).is_none());
+        assert!(pending.is_none());
+    }
 
     #[test]
     fn read_ahead_is_bounded_and_respects_seeks_and_eof() {
