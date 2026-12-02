@@ -3,8 +3,9 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU16, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -14,22 +15,44 @@ use reqwest::{
     header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE},
 };
 use symphonia::core::io::MediaSource;
+use tokio::sync::Semaphore;
 
 use super::super::DecodeError;
 use crate::media::{PlayableMedia, strawcore::valid_media_url};
 
 const CHUNK: u64 = 256 * 1024;
+const READ_AHEAD_THRESHOLD: u64 = 32 * 1024;
+static READ_AHEAD_SLOTS: Semaphore = Semaphore::const_new(16);
 
-pub(super) struct HttpSource {
+#[derive(Clone)]
+struct RangeRequest {
     client: Client,
     url: reqwest::Url,
     headers: HeaderMap,
     cancel: Arc<AtomicBool>,
+}
+
+struct RangeChunk {
+    start: u64,
+    total: u64,
+    data: Vec<u8>,
+}
+
+type FetchResult = (io::Result<RangeChunk>, u16);
+
+struct ReadAhead {
+    start: u64,
+    receiver: Mutex<mpsc::Receiver<FetchResult>>,
+}
+
+pub(super) struct HttpSource {
+    request: RangeRequest,
     status: Arc<AtomicU16>,
     position: u64,
     length: u64,
     cache_start: u64,
     cache: Vec<u8>,
+    read_ahead: Option<ReadAhead>,
 }
 
 impl HttpSource {
@@ -73,15 +96,18 @@ impl HttpSource {
         }
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let mut source = Self {
-            client,
-            url,
-            headers,
-            cancel,
+            request: RangeRequest {
+                client,
+                url,
+                headers,
+                cancel,
+            },
             status,
             position: 0,
             length: 0,
             cache_start: 0,
             cache: Vec::new(),
+            read_ahead: None,
         };
         source.fetch(0).map_err(|_| {
             let status = source.status.load(Ordering::Relaxed);
@@ -95,12 +121,93 @@ impl HttpSource {
     }
 
     fn fetch(&mut self, start: u64) -> io::Result<()> {
+        if self.request.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("media read cancelled"));
+        }
+        let mut result = None;
+        if let Some(mut pending) = self.read_ahead.take() {
+            let receiver = pending.receiver.get_mut().expect("read-ahead receiver");
+            if pending.start == start {
+                // The network request normally completes while the current
+                // range is still being decoded.
+                result = receiver.recv().ok();
+            } else if matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                // Random demuxer seeks must not spawn unbounded work. Retain
+                // the single outstanding request until it completes.
+                self.read_ahead = Some(pending);
+            }
+        }
+        let (chunk, code) = match result {
+            // A transient speculative failure may be retried on demand.
+            Some((Err(_), 0)) | None => self.request.fetch(start, self.length),
+            Some(result) => result,
+        };
+        if code != 0 {
+            self.status.store(code, Ordering::Relaxed);
+        }
+        let chunk = chunk?;
+        if self.length != 0 && chunk.total != self.length {
+            return Err(io::Error::other("inconsistent media content range"));
+        }
+        self.cache_start = chunk.start;
+        self.cache = chunk.data;
+        self.length = chunk.total;
+        Ok(())
+    }
+
+    fn maybe_read_ahead(&mut self) {
+        if self.request.cancel.load(Ordering::Relaxed) || self.read_ahead.is_some() {
+            return;
+        }
+        let Some(start) = read_ahead_start(
+            self.cache_start,
+            self.cache.len() as u64,
+            self.position,
+            self.length,
+        ) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(permit) = READ_AHEAD_SLOTS.try_acquire() else {
+            return;
+        };
+        let request = self.request.clone();
+        let length = self.length;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        runtime.spawn_blocking(move || {
+            let _permit = permit;
+            // Speculative errors are not published to the active decoder
+            // unless this exact range is actually needed.
+            let _ = sender.send(request.fetch(start, length));
+        });
+        self.read_ahead = Some(ReadAhead {
+            start,
+            receiver: Mutex::new(receiver),
+        });
+    }
+}
+
+impl RangeRequest {
+    fn fetch(&self, start: u64, length: u64) -> FetchResult {
+        let status = AtomicU16::new(0);
+        let result = self.fetch_inner(start, length, &status);
+        (result, status.load(Ordering::Relaxed))
+    }
+
+    fn fetch_inner(
+        &self,
+        start: u64,
+        length: u64,
+        status: &AtomicU16,
+    ) -> io::Result<RangeChunk> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::other("media read cancelled"));
         }
         let mut end = start.saturating_add(CHUNK - 1);
-        if self.length != 0 {
-            end = end.min(self.length - 1);
+        if length != 0 {
+            end = end.min(length - 1);
         }
         let started = Instant::now();
         let response = self
@@ -113,7 +220,7 @@ impl HttpSource {
         let code = response.status().as_u16();
         if code != 206 {
             if code >= 400 {
-                self.status.store(code, Ordering::Relaxed);
+                status.store(code, Ordering::Relaxed);
             }
             return Err(io::Error::other("media server did not honor range request"));
         }
@@ -128,7 +235,7 @@ impl HttpSource {
             || last > end
             || last >= total
             || last < first
-            || (self.length != 0 && total != self.length)
+            || (length != 0 && total != length)
         {
             return Err(io::Error::other("inconsistent media content range"));
         }
@@ -149,11 +256,20 @@ impl HttpSource {
                 "media HTTP range download slow"
             );
         }
-        self.cache_start = first;
-        self.cache = data;
-        self.length = total;
-        Ok(())
+        Ok(RangeChunk {
+            start: first,
+            total,
+            data,
+        })
     }
+}
+
+fn read_ahead_start(cache_start: u64, cache_len: u64, position: u64, total: u64) -> Option<u64> {
+    let end = cache_start.checked_add(cache_len)?;
+    if cache_len == 0 || position < cache_start || position > end || end >= total {
+        return None;
+    }
+    (position - cache_start >= READ_AHEAD_THRESHOLD.min(cache_len)).then_some(end)
 }
 
 fn parse_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -164,7 +280,7 @@ fn parse_range(value: &str) -> Option<(u64, u64, u64)> {
 
 impl Read for HttpSource {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.request.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::other("media read cancelled"));
         }
         if output.is_empty() || self.position >= self.length {
@@ -179,6 +295,7 @@ impl Read for HttpSource {
         let count = output.len().min(self.cache.len() - offset);
         output[..count].copy_from_slice(&self.cache[offset..offset + count]);
         self.position += count as u64;
+        self.maybe_read_ahead();
         Ok(count)
     }
 }
@@ -208,7 +325,19 @@ impl MediaSource for HttpSource {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_range;
+    use super::{CHUNK, READ_AHEAD_THRESHOLD, parse_range, read_ahead_start};
+
+    #[test]
+    fn read_ahead_is_bounded_and_respects_seeks_and_eof() {
+        assert_eq!(read_ahead_start(0, CHUNK, 0, CHUNK * 3), None);
+        assert_eq!(
+            read_ahead_start(0, CHUNK, READ_AHEAD_THRESHOLD, CHUNK * 3),
+            Some(CHUNK)
+        );
+        assert_eq!(read_ahead_start(CHUNK, CHUNK, 0, CHUNK * 3), None);
+        assert_eq!(read_ahead_start(0, CHUNK, CHUNK + 1, CHUNK * 3), None);
+        assert_eq!(read_ahead_start(CHUNK, CHUNK, CHUNK * 2, CHUNK * 2), None);
+    }
 
     #[test]
     fn content_range_requires_known_total() {
