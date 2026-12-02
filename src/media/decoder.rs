@@ -39,6 +39,12 @@ impl EncodedOpusFrame {
         self.duration
     }
 
+    /// Transfers the packet to a voice driver without copying its payload.
+    #[must_use]
+    pub fn into_payload(self) -> Vec<u8> {
+        self.payload
+    }
+
     /// Borrows this owned packet as Gloamwire's voice-send boundary.
     pub fn as_voice_frame(&self) -> VoiceResult<VoiceOpusFrame<'_>> {
         VoiceOpusFrame::new(&self.payload, self.duration)
