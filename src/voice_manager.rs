@@ -1167,9 +1167,9 @@ async fn run_voice_worker(
                 if let Some(previous) = playback.last_frame_sent_at {
                     let gap = now.duration_since(previous);
                     if gap > Duration::from_millis(60)
-                        && playback.last_gap_log_at.is_none_or(|last| {
-                            now.duration_since(last) >= Duration::from_secs(10)
-                        })
+                        && playback
+                            .last_gap_log_at
+                            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
                     {
                         warn!(
                             guild_id = guild_id.get(),
