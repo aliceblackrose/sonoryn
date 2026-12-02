@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -42,8 +42,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_VOICE_SESSIONS: usize = 64;
 const VOICE_COMMAND_CAPACITY: usize = 16;
 const VOICE_EVENT_CAPACITY: usize = 64;
-// 200 ms of encoded audio; bounded to avoid buffering entire tracks.
-const DECODER_FRAME_CAPACITY: usize = 10;
+// Up to 500 ms in the channel plus 500 ms in the prebuffer.
+const DECODER_FRAME_CAPACITY: usize = 25;
+const PREBUFFER_FRAMES: usize = 25;
 const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 const MAX_DECODER_RECOVERY_ATTEMPTS: u8 = 2;
 const DECODER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -660,6 +661,7 @@ struct ActivePlayback {
     started_at: Instant,
     last_frame_sent_at: Option<Instant>,
     last_gap_log_at: Option<Instant>,
+    buffer: PlaybackBuffer,
 }
 
 impl ActivePlayback {
@@ -697,6 +699,7 @@ impl ActivePlayback {
             started_at: Instant::now(),
             last_frame_sent_at: None,
             last_gap_log_at: None,
+            buffer: PlaybackBuffer::new(),
         }
     }
 
@@ -724,6 +727,56 @@ enum DecoderEvent {
     Frame(EncodedOpusFrame),
     Finished,
     Failed(PlaybackFailure),
+}
+
+/// Collect a bounded reserve before starting or recovering from starvation.
+/// All received events are stored in self before another await, so cancellation
+/// by the command/voice select cannot discard audio.
+struct PlaybackBuffer {
+    pending: VecDeque<DecoderEvent>,
+    buffering: bool,
+    ended: bool,
+}
+
+impl PlaybackBuffer {
+    fn new() -> Self {
+        Self {
+            pending: VecDeque::with_capacity(PREBUFFER_FRAMES),
+            buffering: true,
+            ended: false,
+        }
+    }
+
+    async fn next(
+        &mut self,
+        receiver: &mut mpsc::Receiver<DecoderEvent>,
+    ) -> (Option<DecoderEvent>, bool) {
+        if !self.buffering {
+            if let Some(event) = self.pending.pop_front() {
+                return (Some(event), false);
+            }
+            if self.ended {
+                return (None, false);
+            }
+            match receiver.try_recv() {
+                Ok(event) => return (Some(event), false),
+                Err(mpsc::error::TryRecvError::Disconnected) => return (None, false),
+                Err(mpsc::error::TryRecvError::Empty) => self.buffering = true,
+            }
+        }
+
+        while self.pending.len() < PREBUFFER_FRAMES && !self.ended {
+            match receiver.recv().await {
+                Some(event) => {
+                    self.ended = !matches!(&event, DecoderEvent::Frame(_));
+                    self.pending.push_back(event);
+                }
+                None => self.ended = true,
+            }
+        }
+        self.buffering = false;
+        (self.pending.pop_front(), true)
+    }
 }
 
 async fn run_voice_worker(
@@ -1147,6 +1200,7 @@ async fn run_voice_worker(
                     break VoiceWorkerStopReason::VoiceFailed(error.to_string());
                 }
                 let duration = frame.duration();
+                let send_started = Instant::now();
                 if let Err(error) = voice_commands
                     .send(VoiceCommand::SendOpus {
                         payload: frame.into_payload(),
@@ -1174,7 +1228,8 @@ async fn run_voice_worker(
                         warn!(
                             guild_id = guild_id.get(),
                             gap_ms = gap.as_millis() as u64,
-                            queued_decoder_events = playback.events.len(),
+                            queued_decoder_events = playback.events.len() + playback.buffer.pending.len(),
+                            voice_send_ms = now.duration_since(send_started).as_millis() as u64,
                             "audio frame submission delayed"
                         );
                         playback.last_gap_log_at = Some(now);
@@ -1404,7 +1459,19 @@ async fn start_next_playback(
 }
 
 async fn recv_decoder_event(active: &mut Option<ActivePlayback>) -> Option<DecoderEvent> {
-    active.as_mut()?.events.recv().await
+    let playback = active.as_mut()?;
+    let (event, rebuffered) = playback.buffer.next(&mut playback.events).await;
+    if rebuffered && matches!(&event, Some(DecoderEvent::Frame(_))) {
+        // Re-anchor pacing after startup or an underrun; never burst to catch up.
+        playback.pacer = VoiceFramePacer::default();
+        if playback.sent_audio {
+            warn!(
+                track_id = playback.track_id.get(),
+                "decoder audio buffer refilled after underrun"
+            );
+        }
+    }
+    event
 }
 
 async fn run_decoder(
@@ -1514,7 +1581,54 @@ async fn disconnect_gateway_voice(gateway: &mut GatewayConnection, guild_id: Gui
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_DECODER_RECOVERY_ATTEMPTS, ended_early, should_recover};
+    use super::{
+        DecoderEvent, EncodedOpusFrame, MAX_DECODER_RECOVERY_ATTEMPTS, PREBUFFER_FRAMES,
+        PlaybackBuffer, ended_early, should_recover,
+    };
+    use gloamwire::voice::VoiceOpusFrameDuration;
+    use tokio::sync::mpsc;
+
+    fn audio_frame() -> DecoderEvent {
+        DecoderEvent::Frame(EncodedOpusFrame::new(
+            vec![0xf8, 0xff, 0xfe],
+            VoiceOpusFrameDuration::TwentyMs,
+        ))
+    }
+
+    #[tokio::test]
+    async fn prebuffer_and_underrun_refill_preserve_frames() {
+        let (sender, mut receiver) = mpsc::channel(PREBUFFER_FRAMES);
+        let mut buffer = PlaybackBuffer::new();
+        for _ in 0..PREBUFFER_FRAMES {
+            assert!(sender.try_send(audio_frame()).is_ok());
+        }
+        let (event, refill) = buffer.next(&mut receiver).await;
+        assert!(matches!(event, Some(DecoderEvent::Frame(_))));
+        assert!(refill);
+        for _ in 1..PREBUFFER_FRAMES {
+            let (event, refill) = buffer.next(&mut receiver).await;
+            assert!(matches!(event, Some(DecoderEvent::Frame(_))));
+            assert!(!refill);
+        }
+
+        // Cancel a partial refill, as a voice command could do.
+        assert!(sender.try_send(audio_frame()).is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), buffer.next(&mut receiver))
+                .await
+                .is_err()
+        );
+        assert_eq!(buffer.pending.len(), 1);
+        // A short stream must drain rather than waiting for a full reserve.
+        assert!(sender.try_send(DecoderEvent::Finished).is_ok());
+        let (event, refill) = buffer.next(&mut receiver).await;
+        assert!(matches!(event, Some(DecoderEvent::Frame(_))));
+        assert!(refill);
+        assert!(matches!(
+            buffer.next(&mut receiver).await.0,
+            Some(DecoderEvent::Finished)
+        ));
+    }
 
     #[test]
     fn half_track_is_not_a_successful_completion() {
