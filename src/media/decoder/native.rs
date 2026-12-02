@@ -29,7 +29,8 @@ use hls::HlsSource;
 use pcm::{Message, Pcm};
 use source::HttpSource;
 
-static WORKERS: Semaphore = Semaphore::const_new(64);
+// Allow up to 64 live voice sessions plus four bounded look-ahead decoders.
+static WORKERS: Semaphore = Semaphore::const_new(68);
 
 #[derive(Debug)]
 pub(super) struct NativeStream {
