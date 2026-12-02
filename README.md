@@ -184,6 +184,7 @@ Direct sources require validated HTTP range responses. Segmented playback suppor
 | `RUST_LOG` | Logging filter; example: `sonoryn=info,gloamwire=info,gloam_commands=info` |
 | `SONORYN_DATABASE_PATH` | Override the default SQLite database location |
 | `SONORYN_RESOLVER_IPV4_ONLY` | Set to `1` to restrict resolver and native media HTTP connections to IPv4 |
+| `SONORYN_OPUS_COMPLEXITY` | Encoder CPU/quality trade-off, 0–10 (default 6; set 9 for the previous default) |
 
 The default database location is `$XDG_STATE_HOME/sonoryn/sonoryn.sqlite3`, falling back to `$HOME/.local/state/sonoryn/sonoryn.sqlite3`.
 
@@ -243,11 +244,11 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
                   └─ DAVE → RTP → transport AEAD → Discord UDP
 ```
 
-A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
+A ten-frame bounded playback channel (200 ms) plus a one-frame native channel backpressures the decoder and absorbs short stalls while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
 
 ### Native audio and DAVE
 
-All builds use the same native Rust audio implementation. The empty `native-audio` Cargo feature remains for compatibility with older build commands. Volume is applied in-process before Opus encoding without restarting playback.
+All builds use the same native Rust audio implementation. Use a release build (`cargo run --release`) for real-time playback; the Linux installer already builds in release mode. Opus remains at a 96 kbps target with 20 ms frames; lower encoder complexity reduces CPU work but can affect audio quality. Volume changes may take longer to drain through the larger bounded buffer. The empty `native-audio` Cargo feature remains for compatibility with older build commands. Volume is applied in-process before Opus encoding without restarting playback.
 
 Sonoryn uses Gloamwire's backend-neutral DAVE interface with a pinned `libdave-rs` adapter to native libdave. Voice joins require DAVE protocol version 1 or higher and wait for an encryption ratchet before playback begins. Sonoryn does not implement bespoke cryptography, and the previous bundled Davey backend is no longer used.
 
