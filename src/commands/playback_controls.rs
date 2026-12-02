@@ -48,7 +48,7 @@ pub(crate) async fn seek(
     .await
     {
         PlaybackControlResult::Accepted => {
-            format!("Seeked to **{}**.", format_position(position))
+            format!("Seeking to **{}**…", format_position(position))
         }
         PlaybackControlResult::NothingPlaying => "Nothing is playing right now.".to_owned(),
         PlaybackControlResult::NotConnected => "I am not connected to voice here.".to_owned(),
