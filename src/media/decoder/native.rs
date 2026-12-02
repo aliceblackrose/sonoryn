@@ -63,18 +63,21 @@ impl NativeStream {
             let status = Arc::new(AtomicU16::new(0));
             let open_source = || -> Result<Box<dyn MediaSource>, DecodeError> {
                 match media.delivery {
-                MediaDelivery::Direct => {
-                    HttpSource::open(&media, ipv4_only, worker_cancel.clone(), status.clone())
-                        .map(|source| Box::new(source) as Box<dyn MediaSource>)
-                }
-                MediaDelivery::Hls => HlsSource::open(
-                    &media,
-                    ipv4_only,
-                    worker_cancel.clone(),
-                    status.clone(),
-                    options,
-                )
-                .map(|source| Box::new(source) as Box<dyn MediaSource>),
+                    MediaDelivery::Direct => HttpSource::open(
+                        &media,
+                        ipv4_only,
+                        worker_cancel.clone(),
+                        status.clone(),
+                    )
+                    .map(|source| Box::new(source) as Box<dyn MediaSource>),
+                    MediaDelivery::Hls => HlsSource::open(
+                        &media,
+                        ipv4_only,
+                        worker_cancel.clone(),
+                        status.clone(),
+                        options,
+                    )
+                    .map(|source| Box::new(source) as Box<dyn MediaSource>),
                 }
             };
             let direct = media.delivery == MediaDelivery::Direct;
@@ -174,7 +177,7 @@ fn decode(
     let params = track.codec_params.clone();
     let mut options = options;
     let mut first_packet = None;
-    let mut seeked_from_start = false;
+    let mut seeked_midstream = false;
     // Short offsets are cheaper to decode normally. For direct seekable media,
     // jump to an earlier packet and discard only the residual PCM/preroll.
     if direct_seek
@@ -214,7 +217,7 @@ fn decode(
         if landed > preroll {
             return Err(DecodeError::Native(SEEK_FALLBACK));
         }
-        seeked_from_start = !landed.is_zero();
+        seeked_midstream = !landed.is_zero();
         options = options.with_start_at(requested.saturating_sub(landed));
         first_packet = Some(packet);
         tracing::debug!(
@@ -236,7 +239,7 @@ fn decode(
             .map_err(|_| DecodeError::Native("Opus decoder initialization failed"))?;
         codec.gain_q8 = gain;
         // Opus pre-skip applies at stream start, not at a mid-stream packet.
-        preskip = if seeked_from_start { 0 } else { skip };
+        preskip = if seeked_midstream { 0 } else { skip };
         opus = Some(codec);
         48_000
     } else {
