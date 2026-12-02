@@ -1642,7 +1642,103 @@ async fn disconnect_gateway_voice(gateway: &mut GatewayConnection, guild_id: Gui
 mod tests {
     use std::time::Duration;
 
-    use super::{MAX_DECODER_RECOVERY_ATTEMPTS, ended_early, lookahead_due, should_recover};
+    use gloamwire::{model::UserId, voice::VoiceOpusFrameDuration};
+    use sonoryn::media::{
+        RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest, TrackSource,
+    };
+    use tokio::sync::mpsc;
+
+    use super::{
+        ActivePlayback, DecoderEvent, EncodedOpusFrame, LOOKAHEAD_SLOTS, LiveVolume,
+        MAX_DECODER_RECOVERY_ATTEMPTS, PlaybackFailure, PreparedPlayback, VoiceFramePacer,
+        ended_early, lookahead_due, recv_decoder_event, should_recover,
+    };
+
+    fn prepared_candidate() -> (PreparedPlayback, mpsc::Sender<DecoderEvent>) {
+        let track_id = TrackId::new(1);
+        let track = Track::from_resolved(
+            track_id,
+            TrackRequest::new("test").expect("request"),
+            RequestedBy::new(UserId::new(1)),
+            ResolvedTrack {
+                source: TrackSource::YouTube,
+                metadata: TrackMetadata {
+                    title: "test".into(),
+                    artist: None,
+                    duration: Some(Duration::from_secs(60)),
+                    artwork_url: None,
+                    webpage_url: "https://example.test/track".into(),
+                },
+                locator: "https://example.test/track".into(),
+            },
+        );
+        let (sender, events) = mpsc::channel(2);
+        let playback = ActivePlayback {
+            track,
+            track_id,
+            position: Duration::ZERO,
+            events,
+            task: tokio::spawn(std::future::pending::<()>()),
+            pacer: VoiceFramePacer::default(),
+            paused: false,
+            speaking: false,
+            recovery_attempts: 0,
+            sent_audio: false,
+            live_volume: LiveVolume::new(100),
+            first_frame: None,
+        };
+        (
+            PreparedPlayback {
+                playback,
+                volume_percent: 100,
+                _permit: LOOKAHEAD_SLOTS.try_acquire().expect("lookahead slot"),
+            },
+            sender,
+        )
+    }
+
+    #[tokio::test]
+    async fn prepared_handoff_preserves_first_frame_and_rejects_stale_audio() {
+        let track_id = TrackId::new(1);
+        let (candidate, sender) = prepared_candidate();
+        let frame = EncodedOpusFrame::new(
+            vec![0xf8, 0xff, 0xfe],
+            VoiceOpusFrameDuration::TwentyMs,
+        );
+        assert!(sender.try_send(DecoderEvent::Frame(frame)).is_ok());
+        assert!(sender.try_send(DecoderEvent::Finished).is_ok());
+        let mut active = candidate.promote(track_id, 100);
+        assert!(
+            active
+                .as_ref()
+                .is_some_and(|playback| playback.first_frame.is_some())
+        );
+        assert!(matches!(
+            recv_decoder_event(&mut active).await,
+            Some(DecoderEvent::Frame(_))
+        ));
+        assert!(matches!(
+            recv_decoder_event(&mut active).await,
+            Some(DecoderEvent::Finished)
+        ));
+
+        let (candidate, _sender) = prepared_candidate();
+        assert!(candidate.promote(TrackId::new(2), 100).is_none());
+        let (candidate, _sender) = prepared_candidate();
+        assert!(candidate.promote(track_id, 50).is_none());
+
+        let (candidate, sender) = prepared_candidate();
+        assert!(
+            sender
+                .try_send(DecoderEvent::Failed(PlaybackFailure::DecoderStart))
+                .is_ok()
+        );
+        assert!(candidate.promote(track_id, 100).is_none());
+
+        let (candidate, _sender) = prepared_candidate();
+        let pending = candidate.promote(track_id, 100).expect("pending decoder");
+        assert!(pending.first_frame.is_none());
+    }
 
     #[test]
     fn lookahead_only_starts_near_a_known_track_end() {
