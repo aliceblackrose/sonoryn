@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use gloamwire::model::GuildId;
+use gloamwire::model::{GuildId, UserId};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,7 @@ struct GuildPlayer {
     now_playing: Option<Track>,
     queue: VecDeque<Track>,
     loop_mode: LoopMode,
+    skip_votes: HashSet<UserId>,
 }
 
 impl GuildPlayer {
@@ -159,6 +160,44 @@ impl PlayerManager {
         self.enqueue(guild_id, track)
     }
 
+    /// Clear upcoming tracks without changing the active track or loop mode.
+    pub fn clear_queued(&mut self, guild_id: GuildId) -> usize {
+        let Some(player) = self.players.get_mut(&guild_id) else {
+            return 0;
+        };
+        let count = player.queue.len();
+        player.queue.clear();
+        count
+    }
+
+    /// Record one vote per eligible listener, pruning listeners who have left.
+    pub fn vote_skip(
+        &mut self,
+        guild_id: GuildId,
+        voter: UserId,
+        eligible: &HashSet<UserId>,
+    ) -> Option<(TrackId, usize, usize)> {
+        let player = self.players.get_mut(&guild_id)?;
+        let track_id = player.now_playing.as_ref()?.id;
+        if !eligible.contains(&voter) {
+            return None;
+        }
+        player.skip_votes.retain(|user| eligible.contains(user));
+        player.skip_votes.insert(voter);
+        let required = eligible.len() / 2 + 1;
+        Some((track_id, player.skip_votes.len(), required))
+    }
+
+    /// Verify that an approved vote still belongs to the active track.
+    #[must_use]
+    pub fn skip_vote_ready(&self, guild_id: GuildId, track_id: TrackId, required: usize) -> bool {
+        self.players.get(&guild_id).is_some_and(|player| {
+            player.now_playing.as_ref().is_some_and(|track| track.id == track_id)
+                && required > 0
+                && player.skip_votes.len() >= required
+        })
+    }
+
     /// Removes one queued track by zero-based index without touching the active track.
     pub fn remove_queued(&mut self, guild_id: GuildId, index: usize) -> Option<Track> {
         self.players.get_mut(&guild_id)?.queue.remove(index)
@@ -214,6 +253,7 @@ impl PlayerManager {
         }
 
         let track = player.queue.pop_front()?;
+        player.skip_votes.clear();
         player.now_playing = Some(track.clone());
         Some(track)
     }
@@ -232,6 +272,7 @@ impl PlayerManager {
             .is_some_and(|track| track.id == track_id);
         if matches {
             player.now_playing = None;
+            player.skip_votes.clear();
         }
         matches
     }
@@ -257,6 +298,7 @@ impl PlayerManager {
             .now_playing
             .take()
             .expect("current track was checked above");
+        player.skip_votes.clear();
         match player.loop_mode {
             LoopMode::Off => {}
             LoopMode::Track => player.queue.push_front(track),
@@ -289,6 +331,7 @@ impl PlayerManager {
                 now_playing: snapshot.now_playing,
                 queue: snapshot.queue.into(),
                 loop_mode: mode,
+                skip_votes: HashSet::new(),
             },
         );
     }
@@ -340,6 +383,40 @@ mod tests {
             RequestedBy::new(UserId::new(7)),
             resolved(id, title),
         )
+    }
+
+    #[test]
+    fn clear_preserves_current_track_and_loop_mode() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        players.enqueue(guild, track(1, "current"));
+        players.enqueue(guild, track(2, "next"));
+        players.start_next(guild);
+        players.set_loop_mode(guild, LoopMode::Track);
+        assert_eq!(players.clear_queued(guild), 1);
+        assert_eq!(players.snapshot(guild).now_playing.unwrap().id, TrackId::new(1));
+        assert_eq!(players.loop_mode(guild), LoopMode::Track);
+        assert_eq!(players.clear_queued(guild), 0);
+    }
+
+    #[test]
+    fn skip_votes_are_unique_and_reset_on_track_completion() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        players.enqueue(guild, track(1, "current"));
+        players.start_next(guild);
+        players.set_loop_mode(guild, LoopMode::Track);
+        let first = UserId::new(1);
+        let second = UserId::new(2);
+        let third = UserId::new(3);
+        let eligible = [first, second, third].into_iter().collect();
+        assert_eq!(players.vote_skip(guild, first, &eligible), Some((TrackId::new(1), 1, 2)));
+        assert_eq!(players.vote_skip(guild, first, &eligible), Some((TrackId::new(1), 1, 2)));
+        assert_eq!(players.vote_skip(guild, second, &eligible), Some((TrackId::new(1), 2, 2)));
+        assert!(players.skip_vote_ready(guild, TrackId::new(1), 2));
+        players.complete_current(guild, TrackId::new(1));
+        players.start_next(guild);
+        assert!(!players.skip_vote_ready(guild, TrackId::new(1), 2));
     }
 
     #[test]

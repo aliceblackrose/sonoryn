@@ -984,7 +984,14 @@ async fn run_voice_worker(
                         .await;
                         PlaybackControlResult::Accepted
                     }
-                    PlaybackAction::Skip => {
+                    PlaybackAction::Skip | PlaybackAction::SkipVoted { .. } => {
+                        if let PlaybackAction::SkipVoted { track_id, required } = action
+                            && (!active.as_ref().is_some_and(|playback| playback.track_id == track_id)
+                                || !players.read().await.skip_vote_ready(guild_id, track_id, required))
+                        {
+                            let _ = response.send(PlaybackControlResult::NothingPlaying);
+                            continue;
+                        }
                         let Some(playback) = active.take() else {
                             let _ = response.send(PlaybackControlResult::NothingPlaying);
                             continue;
