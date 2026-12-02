@@ -21,6 +21,7 @@ pub(super) struct Pcm<'a> {
     encoder: OpusEncoder,
     resampler: Option<SincFixedIn<f32>>,
     input: [Vec<f32>; 2],
+    resampled: Vec<Vec<f32>>,
     rate: u32,
     input_frames: u64,
     output_frames: u64,
@@ -69,6 +70,9 @@ impl<'a> Pcm<'a> {
                 .map_err(|_| DecodeError::Native("resampler initialization failed"))?,
             )
         };
+        let resampled = resampler
+            .as_ref()
+            .map_or_else(Vec::new, |resampler| resampler.output_buffer_allocate(true));
         let delay = resampler
             .as_ref()
             .map_or(0, |resampler| resampler.output_delay());
@@ -78,6 +82,7 @@ impl<'a> Pcm<'a> {
             encoder,
             resampler,
             input: [Vec::with_capacity(CHUNK), Vec::with_capacity(CHUNK)],
+            resampled,
             rate,
             input_frames: 0,
             output_frames: 0,
@@ -95,38 +100,77 @@ impl<'a> Pcm<'a> {
         if !(1..=2).contains(&channels) || !pcm.len().is_multiple_of(channels) {
             return Err(DecodeError::Native("unsupported PCM channel layout"));
         }
+        if self.resampler.is_none() {
+            return self.push_native(pcm, channels);
+        }
         for frame in pcm.chunks_exact(channels) {
             self.input_frames += 1;
-            let left = frame[0];
-            let right = frame[channels - 1];
-            if self.resampler.is_none() {
-                self.output(left, right)?;
+            self.input[0].push(frame[0]);
+            self.input[1].push(frame[channels - 1]);
+            if self.input[0].len() == CHUNK {
+                self.resample(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The common 48 kHz path can skip and copy whole spans instead of
+    // doing per-sample cancellation checks and bookkeeping.
+    fn push_native(&mut self, mut pcm: &[f32], channels: usize) -> Result<(), DecodeError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(DecodeError::Native("cancelled"));
+        }
+        let frames = pcm.len() / channels;
+        let skip = self.skip.min(frames as u64) as usize;
+        self.skip -= skip as u64;
+        self.input_frames += frames as u64;
+        self.output_frames += skip as u64;
+        pcm = &pcm[skip * channels..];
+        while !pcm.is_empty() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(DecodeError::Native("cancelled"));
+            }
+            let take = (FRAME - self.frame.len() / 2).min(pcm.len() / channels);
+            let (chunk, remaining) = pcm.split_at(take * channels);
+            if channels == 2 {
+                self.frame.extend(chunk.iter().copied().map(finite_sample));
             } else {
-                self.input[0].push(left);
-                self.input[1].push(right);
-                if self.input[0].len() == CHUNK {
-                    self.resample(false)?;
+                for &sample in chunk {
+                    let sample = finite_sample(sample);
+                    self.frame.extend_from_slice(&[sample, sample]);
                 }
             }
+            self.output_frames += take as u64;
+            if self.frame.len() == FRAME * 2 {
+                self.emit()?;
+            }
+            pcm = remaining;
         }
         Ok(())
     }
 
     fn resample(&mut self, partial: bool) -> Result<(), DecodeError> {
         let resampler = self.resampler.as_mut().expect("resampler initialized");
-        let output = if partial {
-            resampler.process_partial(Some(&self.input), None)
-        } else {
-            resampler.process(&self.input, None)
-        }
-        .map_err(|_| DecodeError::Native("PCM resampling failed"))?;
-        self.input.iter_mut().for_each(Vec::clear);
-        for (&left, &right) in output[0].iter().zip(&output[1]) {
-            if self.delay > 0 {
-                self.delay -= 1;
-            } else if self.output_frames < self.target_frames() {
-                self.output(left, right)?;
+        if partial {
+            // Reuse the input allocation for the zero-padded filter tail.
+            for channel in &mut self.input {
+                channel.resize(CHUNK, 0.0);
             }
+        }
+        let (_, written) = resampler
+            .process_into_buffer(&self.input, &mut self.resampled, None)
+            .map_err(|_| DecodeError::Native("PCM resampling failed"))?;
+        self.input.iter_mut().for_each(Vec::clear);
+        let target = self.target_frames();
+        let start = self.delay.min(written);
+        self.delay -= start;
+        for index in start..written {
+            if self.output_frames >= target {
+                break;
+            }
+            let left = self.resampled[0][index];
+            let right = self.resampled[1][index];
+            self.output(left, right)?;
         }
         Ok(())
     }
@@ -145,8 +189,7 @@ impl<'a> Pcm<'a> {
             return Ok(());
         }
         for sample in [left, right] {
-            let sample = if sample.is_finite() { sample } else { 0.0 };
-            self.frame.push(sample);
+            self.frame.push(finite_sample(sample));
         }
         if self.frame.len() == FRAME * 2 {
             self.emit()?;
@@ -197,6 +240,10 @@ impl<'a> Pcm<'a> {
     }
 }
 
+fn finite_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
 // Read once per decoder, not on the per-packet hot path.
 fn opus_complexity(value: Option<&str>) -> i32 {
     value
@@ -214,7 +261,35 @@ fn apply_volume(samples: &mut [f32], volume: &LiveVolume) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveVolume, apply_volume, opus_complexity};
+    use std::{sync::atomic::AtomicBool, time::Duration};
+
+    use tokio::sync::mpsc;
+
+    use super::{DecodeOptions, FRAME, LiveVolume, Pcm, apply_volume, opus_complexity};
+
+    #[test]
+    fn native_pcm_spans_preserve_seek_and_partial_frame_counts() {
+        for channels in [1, 2] {
+            let (sender, mut receiver) = mpsc::channel(8);
+            let cancel = AtomicBool::new(false);
+            let volume = LiveVolume::new(100);
+            let options = DecodeOptions::new().with_start_at(Duration::from_millis(20));
+            let mut pcm = Pcm::new(48_000, options, &sender, &cancel, &volume).expect("PCM");
+            pcm.push(&vec![0.25; 500 * channels], channels)
+                .expect("first span");
+            pcm.push(&vec![0.25; (FRAME * 3 - 500 + 1) * channels], channels)
+                .expect("second span");
+            assert_eq!(pcm.skip, 0);
+            assert_eq!(pcm.output_frames, (FRAME * 3 + 1) as u64);
+            pcm.finish().expect("flush");
+            let mut count = 0;
+            while let Ok(message) = receiver.try_recv() {
+                assert!(message.expect("packet").is_some());
+                count += 1;
+            }
+            assert_eq!(count, 3);
+        }
+    }
 
     #[test]
     fn opus_complexity_defaults_and_validates_bounds() {
