@@ -170,7 +170,7 @@ Queue positions are one-based and refer only to the queued entries under **Queue
 | YouTube playlist expansion | Not supported by the current extractor |
 | Non-YouTube sources | Not supported |
 | Live URLs | Recognized; live playback needs broader validation |
-| Seeking and HLS playback | Limited by media format and source compatibility |
+| Seeking and HLS playback | Direct-media packet seeking with sequential fallback; HLS limited by media format and source compatibility |
 | Production deployment and sharding | Not ready |
 
 Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
@@ -184,6 +184,7 @@ Direct sources require validated HTTP range responses. Segmented playback suppor
 | `RUST_LOG` | Logging filter; example: `sonoryn=info,gloamwire=info,gloam_commands=info` |
 | `SONORYN_DATABASE_PATH` | Override the default SQLite database location |
 | `SONORYN_RESOLVER_IPV4_ONLY` | Set to `1` to restrict resolver and native media HTTP connections to IPv4 |
+| `SONORYN_OPUS_COMPLEXITY` | Encoder CPU/quality trade-off, 0–10 (default 6; set 9 for the previous default) |
 
 The default database location is `$XDG_STATE_HOME/sonoryn/sonoryn.sqlite3`, falling back to `$HOME/.local/state/sonoryn/sonoryn.sqlite3`.
 
@@ -243,11 +244,11 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
                   └─ DAVE → RTP → transport AEAD → Discord UDP
 ```
 
-A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
+A 25-frame playback channel plus a 25-frame startup/recovery reserve (up to one second of encoded audio, plus the native channel) backpressures the decoder and absorbs short stalls while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
 
 ### Native audio and DAVE
 
-All builds use the same native Rust audio implementation. The empty `native-audio` Cargo feature remains for compatibility with older build commands. Volume is applied in-process before Opus encoding without restarting playback.
+All builds use the same native Rust audio implementation. Use a release build (`cargo run --release`) for real-time playback; the Linux installer already builds in release mode. Opus remains at a 96 kbps target with 20 ms frames; lower encoder complexity reduces CPU work but can affect audio quality. Volume changes may take longer to drain through the larger bounded buffer. Startup and underrun recovery collect up to 500 ms of encoded audio before restarting the frame clock; short tracks drain immediately when their terminal event arrives. Debug logs report slow media range downloads, while warnings identify decoder underruns and delayed voice sends. Direct HTTPS playback overlaps the next 256 KiB download with decoding, with one speculative range per source and up to 16 concurrent background requests. The PCM pipeline also reuses resampling buffers and processes native-rate audio in spans. Debug logs identify read-ahead waits without exposing media URLs. The empty `native-audio` Cargo feature remains for compatibility with older build commands. Volume is applied in-process before Opus encoding without restarting playback.
 
 Sonoryn uses Gloamwire's backend-neutral DAVE interface with a pinned `libdave-rs` adapter to native libdave. Voice joins require DAVE protocol version 1 or higher and wait for an encryption ratchet before playback begins. Sonoryn does not implement bespoke cryptography, and the previous bundled Davey backend is no longer used.
 

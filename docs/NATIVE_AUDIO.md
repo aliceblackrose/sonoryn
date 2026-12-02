@@ -8,7 +8,15 @@ dependencies.
 
 - Symphonia demultiplexes WebM and MP4; supported audio is decoded, normalized,
   resampled with Rubato, and encoded as 48 kHz stereo, 20 ms Opus by opus-pure.
-- The HTTPS source uses validated range responses and a 256 KiB cache.
+- The HTTPS source uses validated 256 KiB range responses. Once 32 KiB
+  of the current range has been consumed, a bounded background worker
+  prepares the next range. Each source holds at most one speculative
+  range, with up to 16 concurrent background range requests process-wide.
+  Seek mismatches discard stale results; speculative HTTP failures are
+  isolated from active playback until the corresponding range is needed.
+- The 48 kHz PCM path processes contiguous spans and batches seek discard;
+  resampling uses reusable output buffers and zero-padded input buffers.
+  The original 48 kHz stereo, 20 ms Opus output and live gain are retained.
 - Up to 64 blocking decoder workers are admitted; dropping playback closes
   its channel and signals cancellation. An in-flight HTTP read may finish
   before the worker exits.
@@ -22,8 +30,11 @@ Volume changes do not reopen media, cancel the decoder, reset the pacer or
 finish speaking. Buffered packets retain their previous gain. Tests exercise
 gain changes, mute, restoration and independent control handles.
 
-Seeking currently decodes and discards samples from the beginning. Long seeks
-may hit the stall deadline. Opus passthrough is not enabled because pre-skip,
+Direct media seeking uses the container time base and a packet seek with 120 ms
+of requested preroll, then discards residual decoded PCM. The first selected
+packet is checked against the requested seek point. If packet seeking fails,
+the source is reopened from the beginning and sequential seeking is used;
+long fallback seeks may still hit the stall deadline. HLS remains sequential. Opus passthrough is not enabled because pre-skip,
 padding, gain, packet duration and seek semantics require validation.
 
 ## Segmented playback
@@ -55,6 +66,10 @@ the scripts default to main, with `SONORYN_REF` available to select a branch.
 - [ ] Measure CPU, memory, startup latency and audio quality.
 - [ ] Review codec conformance and dependencies.
 
-The voice worker retains its two-frame channel, 20 ms position accounting,
+The voice worker uses a 25-frame channel and a bounded 25-frame startup/underrun reserve, 20 ms position accounting,
 voice pacing, DAVE protection, bounded recovery and stall timeout. Tests must
 use authorized media or local fixtures.
+
+## Voice transport recovery
+
+On a recoverable voice transport failure, the manager retains the current queue and playback checkpoint, leaves the failed session and schedules a fresh voice rendezvous. Up to five reconnect attempts use 1, 2, 4, 8 and 16 second backoff; a worker surviving at least 60 seconds resets the retry budget. A new DAVE session is negotiated before restoring the matching track position, pause state and volume. Known terminal close codes, explicit leave and shutdown do not retry; stop during scheduled backoff cancels the retry. The original driver error is retained where available. This is fresh-session recovery, not Voice Gateway RESUME, and cannot guarantee uninterrupted audio during a transport outage.
