@@ -24,7 +24,7 @@ const ERROR_MESSAGE_LIMIT: usize = 240;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
     commands![
-        play, skip, pause, resume, stop, remove, move_track, queue, nowplaying
+        play, skip, pause, resume, stop, remove, move_track, queue, nowplaying, np
     ]
 }
 
@@ -64,6 +64,10 @@ pub(crate) async fn play(
         }
     };
 
+    if !ctx.data().player_manager.read().await.settings(guild_id).allows(request.input()) {
+        ctx.reply_status("That source is disabled in this server.").await?;
+        return Ok(());
+    }
     ctx.defer_ephemeral().await?;
     let resolved = match ctx.data().resolver.resolve(&request).await {
         Ok(resolved) => resolved,
@@ -116,6 +120,12 @@ pub(crate) async fn play(
 
     let (track, queue_position) = {
         let mut players = ctx.data().player_manager.write().await;
+        let settings = players.settings(guild_id);
+        if !settings.allows(request.input()) || !settings.allows(&resolved.metadata.webpage_url) {
+            drop(players);
+            ctx.reply_status("That source is disabled in this server.").await?;
+            return Ok(());
+        }
         if !players.can_enqueue(guild_id, 1) {
             drop(players);
             ctx.reply_status(QUEUE_CAPACITY_MESSAGE).await?;
@@ -172,10 +182,25 @@ pub(crate) async fn play(
 }
 
 #[command(description = "Skip the current track", guild_only)]
-pub(crate) async fn skip(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn skip(
+    ctx: Context<AppState>,
+    #[description = "Upcoming queue position to skip to"]
+    #[min = 1]
+    to: Option<i64>,
+) -> Result<()> {
+    let action = match to {
+        Some(position) => match usize::try_from(position) {
+            Ok(position) if position > 0 => PlaybackAction::SkipTo { position },
+            _ => {
+                ctx.reply_status("That queue position is invalid.").await?;
+                return Ok(());
+            }
+        },
+        None => PlaybackAction::Skip,
+    };
     run_simple_control(
         &ctx,
-        PlaybackAction::Skip,
+        action,
         "Skipped the current track.",
         "Nothing is playing right now.",
     )
@@ -224,6 +249,9 @@ pub(crate) async fn remove(
     #[description = "One-based queue position"]
     #[min = 1]
     position: i64,
+    #[description = "Last position to remove, inclusive"]
+    #[min = 1]
+    until: Option<i64>,
 ) -> Result<()> {
     let Some(guild_id) = require_queue_control_context(&ctx).await? else {
         return Ok(());
@@ -232,6 +260,19 @@ pub(crate) async fn remove(
         ctx.reply_status("That queue position is invalid.").await?;
         return Ok(());
     };
+
+    if let Some(until) = until {
+        let Some(end) = queue_index(until) else {
+            ctx.reply_status("That queue position is invalid.").await?;
+            return Ok(());
+        };
+        let count = ctx.data().player_manager.write().await.remove_range(guild_id, index, end);
+        match count {
+            Some(count) => ctx.reply_status(format!("Removed {count} queued tracks.")).await?,
+            None => ctx.reply_status("That queue range is invalid.").await?,
+        };
+        return Ok(());
+    }
 
     let removed = {
         let mut players = ctx.data().player_manager.write().await;
@@ -334,6 +375,11 @@ pub(crate) async fn queue(ctx: Context<AppState>) -> Result<()> {
     guild_only
 )]
 pub(crate) async fn nowplaying(ctx: Context<AppState>) -> Result<()> {
+    panel::reply_view(&ctx, panel::View::Player).await
+}
+
+#[command(description = "Show the current track", guild_only)]
+pub(crate) async fn np(ctx: Context<AppState>) -> Result<()> {
     panel::reply_view(&ctx, panel::View::Player).await
 }
 

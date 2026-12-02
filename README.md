@@ -14,6 +14,17 @@ Implemented prototype commands:
 
 - `/play <query>` — resolve and enqueue a URL or search query and automatically join the invoker's voice channel.
 - `/skip` — cancel the current decoder and advance the FIFO queue.
+- `/voteskip` — request a strict majority of listeners to skip the current track.
+- `/clear` — remove upcoming tracks while keeping the current song.
+- `/repeat` — toggle track repeat; `/loop` retains all loop modes.
+- `/summon` — alias for `/join`.
+- `/version` — show the application version.
+- `/np` — alias for `/nowplaying`.
+- `/superplay mode query` — play a song next, jump to a song, or enqueue a playlist in original, reversed, or shuffled order (up to 25 tracks).
+- `/skip to` — optionally skip to an upcoming queue position.
+- `/remove position until` — optionally remove an inclusive upcoming queue range.
+- `/autopause` — toggle pausing the next queued track after natural completion; `/resume` continues.
+- `/managesources` — Manage Server permission required; show or edit semicolon-separated domain rules for new song and playlist requests. Deny rules win. An empty allowlist permits any supported source. Existing queue/history entries are unaffected. Settings persist in SQLite.
 - `/pause` and `/resume` — pause/resume frame consumption without blocking Voice Gateway/DAVE processing.
 - `/stop` — cancel playback and clear the guild queue.
 - `/remove <position>` — remove a queued track by its one-based queue position.
@@ -158,3 +169,5 @@ By default, the HTTP resolver uses the system's normal address-family selection.
 ### Runtime capacity limits
 
 Sonoryn admits up to 250 outstanding tracks per guild (including the currently playing track), 10,000 across all guilds, and 64 simultaneous pending or established voice sessions. These are fixed defaults in the source. Playlist additions are all-or-nothing at capacity, and history replay is subject to the same queue limits. Existing saved queues are not truncated; oversized queues can drain normally but cannot grow until capacity is available. These limits are admission safeguards, not a guarantee of host capacity.
+
+Command feature inspiration: [Parrot](https://github.com/aquelemiguel/parrot) (MIT). Sonoryn implements these behaviors independently using its existing player, command framework and voice transport.

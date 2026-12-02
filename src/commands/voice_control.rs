@@ -10,7 +10,7 @@ use crate::{
 };
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![join, leave]
+    commands![join, leave, summon]
 }
 
 #[command(description = "Join your current voice channel", guild_only)]
@@ -79,6 +79,11 @@ pub(crate) async fn join(ctx: Context<AppState>) -> Result<()> {
     };
     ctx.reply_status(message).await?;
     Ok(())
+}
+
+#[command(description = "Join your current voice channel", guild_only)]
+pub(crate) async fn summon(ctx: Context<AppState>) -> Result<()> {
+    join(ctx).await
 }
 
 #[command(description = "Disconnect Sonoryn from voice", guild_only)]

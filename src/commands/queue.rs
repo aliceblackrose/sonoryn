@@ -1,10 +1,10 @@
-use std::fmt::Write;
+use std::{collections::HashSet, fmt::Write};
 
 use gloam_commands::prelude::*;
-use gloamwire::model::{ChannelId, GuildId, UserId};
+use gloamwire::model::{ChannelId, GuildId, Permissions, UserId};
 use sonoryn::{
     media::Track,
-    player::{LoopMode, PlayerSnapshot},
+    player::{LoopMode, PlayerSnapshot, parse_domains},
 };
 use tokio::sync::oneshot;
 
@@ -20,7 +20,165 @@ const HISTORY_PREVIEW_LIMIT: usize = 10;
 const TRACK_TITLE_LIMIT: usize = 64;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![shuffle, loop_mode, queue_page, previous, history]
+    commands![shuffle, loop_mode, queue_page, previous, history, clear, repeat, voteskip, autopause, managesources]
+}
+
+#[command(description = "Toggle pausing after each completed song", guild_only)]
+pub(crate) async fn autopause(ctx: Context<AppState>) -> Result<()> {
+    let Some(guild_id) = require_queue_control_context(&ctx).await? else {
+        return Ok(());
+    };
+    let enabled = {
+        let mut players = ctx.data().player_manager.write().await;
+        let mut settings = players.settings(guild_id);
+        settings.autopause = !settings.autopause;
+        let enabled = settings.autopause;
+        players.set_settings(guild_id, settings);
+        enabled
+    };
+    let message = if enabled {
+        "Autopause enabled. The next queued track will wait for /resume after this song finishes."
+    } else {
+        "Autopause disabled. Future tracks will advance automatically."
+    };
+    ctx.reply_status(message).await?;
+    Ok(())
+}
+
+#[command(description = "Manage allowed and blocked source domains", guild_only)]
+pub(crate) async fn managesources(
+    ctx: Context<AppState>,
+    #[description = "Allowed domains, separated by semicolons; empty clears"]
+    #[max_length = 500]
+    allowed: Option<String>,
+    #[description = "Blocked domains, separated by semicolons; empty clears"]
+    #[max_length = 500]
+    blocked: Option<String>,
+) -> Result<()> {
+    let Some(guild_id) = ctx.interaction().guild_id else {
+        return Ok(());
+    };
+    let can_manage = ctx.interaction().member.as_ref()
+        .and_then(|member| member.permissions)
+        .is_some_and(|permissions| permissions.intersects(Permissions::MANAGE_GUILD | Permissions::ADMINISTRATOR));
+    if !can_manage {
+        ctx.reply_status("Manage Server permission is required.").await?;
+        return Ok(());
+    }
+    let allowed = match allowed.as_deref().map(parse_domains).transpose() {
+        Ok(domains) => domains,
+        Err(message) => {
+            ctx.reply_status(message).await?;
+            return Ok(());
+        }
+    };
+    let blocked = match blocked.as_deref().map(parse_domains).transpose() {
+        Ok(domains) => domains,
+        Err(message) => {
+            ctx.reply_status(message).await?;
+            return Ok(());
+        }
+    };
+    let settings = {
+        let mut players = ctx.data().player_manager.write().await;
+        let mut settings = players.settings(guild_id);
+        if let Some(allowed) = allowed {
+            settings.allowed_domains = allowed;
+        }
+        if let Some(blocked) = blocked {
+            settings.blocked_domains = blocked;
+        }
+        players.set_settings(guild_id, settings.clone());
+        settings
+    };
+    let display = |domains: &[String]| {
+        if domains.is_empty() { "none".to_owned() } else { domains.join("; ") }
+    };
+    ctx.reply_status(format!(
+        "Allowed: {} (none = any supported domain)\nBlocked: {}\nBlocked rules take precedence. Applies to newly added tracks and playlists.",
+        display(&settings.allowed_domains), display(&settings.blocked_domains)
+    )).await?;
+    Ok(())
+}
+
+#[command(description = "Clear upcoming tracks without stopping the current song", guild_only)]
+pub(crate) async fn clear(ctx: Context<AppState>) -> Result<()> {
+    let Some(guild_id) = require_queue_control_context(&ctx).await? else {
+        return Ok(());
+    };
+    let removed = ctx.data().player_manager.write().await.clear_queued(guild_id);
+    ctx.reply_status(format!("Cleared {removed} queued tracks.")).await?;
+    Ok(())
+}
+
+#[command(description = "Toggle repeat of the current track", guild_only)]
+pub(crate) async fn repeat(ctx: Context<AppState>) -> Result<()> {
+    let Some(guild_id) = require_queue_control_context(&ctx).await? else {
+        return Ok(());
+    };
+    let mode = {
+        let mut players = ctx.data().player_manager.write().await;
+        let mode = if players.loop_mode(guild_id) == LoopMode::Track {
+            LoopMode::Off
+        } else {
+            LoopMode::Track
+        };
+        players.set_loop_mode(guild_id, mode);
+        mode
+    };
+    ctx.reply_status(format!("Loop mode: **{}**.", loop_mode_name(mode))).await?;
+    Ok(())
+}
+
+#[command(description = "Vote to skip the current track", guild_only)]
+pub(crate) async fn voteskip(ctx: Context<AppState>) -> Result<()> {
+    let Some(guild_id) = require_queue_control_context(&ctx).await? else {
+        return Ok(());
+    };
+    let Some(user_id) = invoking_user_id(ctx.interaction()) else {
+        return Ok(());
+    };
+    let (channel_id, eligible) = {
+        let cache = ctx.data().cache.read().await;
+        let channel_id = cache.voice_state(guild_id, user_id).and_then(|state| state.channel_id);
+        let eligible: HashSet<_> = cache.guild(guild_id).into_iter()
+            .flat_map(|guild| &guild.voice_states)
+            .filter(|state| channel_id.is_some() && state.channel_id == channel_id)
+            .filter(|state| {
+                let user = state.member.as_ref().and_then(|member| member.user.as_ref())
+                    .or_else(|| cache.user(state.user_id));
+                cache.current_user().is_none_or(|bot| bot.id != state.user_id)
+                    && user.is_none_or(|user| user.bot != Some(true))
+            })
+            .map(|state| state.user_id)
+            .collect();
+        (channel_id, eligible)
+    };
+    let Some(channel_id) = channel_id else {
+        ctx.reply_status("You left the voice channel.").await?;
+        return Ok(());
+    };
+    if !eligible.contains(&user_id) {
+        ctx.reply_status("Your voice membership could not be verified. Try again.").await?;
+        return Ok(());
+    }
+    let vote = ctx.data().player_manager.write().await.vote_skip(guild_id, user_id, &eligible);
+    let Some((track_id, votes, required)) = vote else {
+        ctx.reply_status("Nothing is playing right now.").await?;
+        return Ok(());
+    };
+    let message = if votes < required {
+        format!("Skip votes: **{votes}/{required}**.")
+    } else {
+        match playback_action(ctx.data(), guild_id, channel_id, PlaybackAction::SkipVoted { track_id, required }).await {
+            PlaybackControlResult::Accepted => "Vote passed. Skipped the current track.".to_owned(),
+            PlaybackControlResult::NothingPlaying => "The track changed before the vote completed.".to_owned(),
+            PlaybackControlResult::Failed(error) => error,
+            _ => "Voice connection changed before the vote completed.".to_owned(),
+        }
+    };
+    ctx.reply_status(message).await?;
+    Ok(())
 }
 
 #[command(description = "Shuffle the queued tracks", guild_only)]

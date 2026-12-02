@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use gloamwire::model::GuildId;
+use gloamwire::model::{GuildId, UserId};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,7 @@ struct GuildPlayer {
     now_playing: Option<Track>,
     queue: VecDeque<Track>,
     loop_mode: LoopMode,
+    skip_votes: HashSet<UserId>,
 }
 
 impl GuildPlayer {
@@ -64,6 +65,82 @@ impl GuildPlayer {
     }
 }
 
+/// Durable settings are separate from the queue so stopping playback preserves them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuildSettings {
+    pub autopause: bool,
+    pub allowed_domains: Vec<String>,
+    pub blocked_domains: Vec<String>,
+}
+
+impl Default for GuildSettings {
+    fn default() -> Self {
+        Self {
+            autopause: false,
+            allowed_domains: vec!["youtube.com".to_owned(), "youtu.be".to_owned()],
+            blocked_domains: Vec::new(),
+        }
+    }
+}
+
+impl GuildSettings {
+    /// Check the public request URL (free text searches use YouTube).
+    #[must_use]
+    pub fn allows(&self, input: &str) -> bool {
+        let input = input.trim();
+        if !input.contains("://") {
+            return self.allows("https://youtube.com");
+        }
+        let parsed = reqwest::Url::parse(input);
+        let domain = match &parsed {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                let Some(host) = url.host_str() else {
+                    return false;
+                };
+                host
+            }
+            Ok(_) => return false,
+            Err(_) => return false,
+        };
+        let domain = domain.trim_end_matches('.');
+        let matches = |rule: &String| {
+            domain == rule || domain.strip_suffix(rule.as_str()).is_some_and(|prefix| prefix.ends_with('.'))
+        };
+        !self.blocked_domains.iter().any(matches)
+            && (self.allowed_domains.is_empty() || self.allowed_domains.iter().any(matches))
+    }
+}
+
+/// Parse a bounded semicolon-separated domain list. Empty means no rules.
+pub fn parse_domains(input: &str) -> Result<Vec<String>, &'static str> {
+    let mut domains = Vec::new();
+    for raw in input.split(';').map(str::trim).filter(|raw| !raw.is_empty()) {
+        let domain = raw.to_ascii_lowercase();
+        let domain = domain.trim_end_matches('.');
+        if domain.len() > 253
+            || !domain.contains('.')
+            || domain.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+        {
+            return Err("Use plain domain names separated by semicolons.");
+        }
+        if !domains.iter().any(|value| value == domain) {
+            domains.push(domain.to_owned());
+        }
+        if domains.len() > 20 {
+            return Err("Use at most 20 domains per list.");
+        }
+    }
+    domains.sort_unstable();
+    Ok(domains)
+}
+
 /// Owns isolated playback state for every guild known to Sonoryn.
 ///
 /// The manager deliberately contains no Discord transport or resolver handles.
@@ -72,6 +149,7 @@ impl GuildPlayer {
 #[derive(Debug, Default)]
 pub struct PlayerManager {
     players: HashMap<GuildId, GuildPlayer>,
+    settings: HashMap<GuildId, GuildSettings>,
     next_track_id: u64,
 }
 
@@ -79,6 +157,24 @@ impl PlayerManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn settings(&self, guild_id: GuildId) -> GuildSettings {
+        self.settings.get(&guild_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_settings(&mut self, guild_id: GuildId, settings: GuildSettings) {
+        if settings == GuildSettings::default() {
+            self.settings.remove(&guild_id);
+        } else {
+            self.settings.insert(guild_id, settings);
+        }
+    }
+
+    #[must_use]
+    pub fn autopause(&self, guild_id: GuildId) -> bool {
+        self.settings.get(&guild_id).is_some_and(|settings| settings.autopause)
     }
 
     /// Returns a detached snapshot so callers do not need to retain a manager lock
@@ -159,6 +255,79 @@ impl PlayerManager {
         self.enqueue(guild_id, track)
     }
 
+    /// Clear upcoming tracks without changing the active track or loop mode.
+    pub fn clear_queued(&mut self, guild_id: GuildId) -> usize {
+        let Some(player) = self.players.get_mut(&guild_id) else {
+            return 0;
+        };
+        let count = player.queue.len();
+        player.queue.clear();
+        count
+    }
+
+    /// Record one vote per eligible listener, pruning listeners who have left.
+    pub fn vote_skip(
+        &mut self,
+        guild_id: GuildId,
+        voter: UserId,
+        eligible: &HashSet<UserId>,
+    ) -> Option<(TrackId, usize, usize)> {
+        let player = self.players.get_mut(&guild_id)?;
+        let track_id = player.now_playing.as_ref()?.id;
+        if !eligible.contains(&voter) {
+            return None;
+        }
+        player.skip_votes.retain(|user| eligible.contains(user));
+        player.skip_votes.insert(voter);
+        let required = eligible.len() / 2 + 1;
+        Some((track_id, player.skip_votes.len(), required))
+    }
+
+    /// Verify that an approved vote still belongs to the active track.
+    #[must_use]
+    pub fn skip_vote_ready(&self, guild_id: GuildId, track_id: TrackId, required: usize) -> bool {
+        self.players.get(&guild_id).is_some_and(|player| {
+            player.now_playing.as_ref().is_some_and(|track| track.id == track_id)
+                && required > 0
+                && player.skip_votes.len() >= required
+        })
+    }
+
+    /// Promote an existing queued track without touching the current track.
+    pub fn prioritize_queued(&mut self, guild_id: GuildId, track_id: TrackId) -> bool {
+        let Some(player) = self.players.get_mut(&guild_id) else {
+            return false;
+        };
+        let Some(index) = player.queue.iter().position(|track| track.id == track_id) else {
+            return false;
+        };
+        let track = player.queue.remove(index).expect("queue index was checked");
+        player.queue.push_front(track);
+        true
+    }
+
+    /// Remove an inclusive range of upcoming tracks, with no partial mutation
+    /// if either bound is invalid.
+    pub fn remove_range(&mut self, guild_id: GuildId, from: usize, until: usize) -> Option<usize> {
+        let player = self.players.get_mut(&guild_id)?;
+        if from > until || until >= player.queue.len() {
+            return None;
+        }
+        Some(player.queue.drain(from..=until).count())
+    }
+
+    /// Discard queued tracks before the desired one-based position.
+    pub fn discard_before(&mut self, guild_id: GuildId, position: usize) -> bool {
+        let Some(player) = self.players.get_mut(&guild_id) else {
+            return false;
+        };
+        if position == 0 || position > player.queue.len() {
+            return false;
+        }
+        player.queue.drain(..position - 1);
+        true
+    }
+
     /// Removes one queued track by zero-based index without touching the active track.
     pub fn remove_queued(&mut self, guild_id: GuildId, index: usize) -> Option<Track> {
         self.players.get_mut(&guild_id)?.queue.remove(index)
@@ -214,6 +383,7 @@ impl PlayerManager {
         }
 
         let track = player.queue.pop_front()?;
+        player.skip_votes.clear();
         player.now_playing = Some(track.clone());
         Some(track)
     }
@@ -232,6 +402,7 @@ impl PlayerManager {
             .is_some_and(|track| track.id == track_id);
         if matches {
             player.now_playing = None;
+            player.skip_votes.clear();
         }
         matches
     }
@@ -257,6 +428,7 @@ impl PlayerManager {
             .now_playing
             .take()
             .expect("current track was checked above");
+        player.skip_votes.clear();
         match player.loop_mode {
             LoopMode::Off => {}
             LoopMode::Track => player.queue.push_front(track),
@@ -275,7 +447,7 @@ impl PlayerManager {
 
     /// Guilds with durable queue or repeat state.
     pub fn guild_ids(&self) -> impl Iterator<Item = GuildId> + '_ {
-        self.players.keys().copied()
+        self.players.keys().chain(self.settings.keys()).copied()
     }
 
     /// Restore a detached snapshot without changing track IDs or queue order.
@@ -289,6 +461,7 @@ impl PlayerManager {
                 now_playing: snapshot.now_playing,
                 queue: snapshot.queue.into(),
                 loop_mode: mode,
+                skip_votes: HashSet::new(),
             },
         );
     }
@@ -340,6 +513,87 @@ mod tests {
             RequestedBy::new(UserId::new(7)),
             resolved(id, title),
         )
+    }
+
+    #[test]
+    fn source_rules_use_domain_boundaries_and_deny_precedence() {
+        use super::{GuildSettings, parse_domains};
+
+        let settings = GuildSettings {
+            blocked_domains: parse_domains("music.youtube.com").unwrap(),
+            ..GuildSettings::default()
+        };
+        assert!(settings.allows("a song"));
+        assert!(settings.allows("https://www.youtube.com/watch?v=1"));
+        assert!(!settings.allows("https://music.youtube.com/watch?v=1"));
+        assert!(!settings.allows("https://notyoutube.com/watch?v=1"));
+        assert!(!settings.allows("https://youtube.com.evil.test/watch?v=1"));
+        assert!(parse_domains("https://youtube.com").is_err());
+    }
+
+    #[test]
+    fn settings_survive_queue_clear() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        let settings = super::GuildSettings {
+            autopause: true,
+            ..super::GuildSettings::default()
+        };
+        players.set_settings(guild, settings.clone());
+        players.clear(guild);
+        assert_eq!(players.settings(guild), settings);
+    }
+
+    #[test]
+    fn priority_and_range_edits_preserve_the_current_track() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        for id in 1..=4 {
+            players.enqueue(guild, track(id, "song"));
+        }
+        players.start_next(guild);
+        assert!(players.prioritize_queued(guild, TrackId::new(4)));
+        assert_eq!(players.snapshot(guild).queue[0].id, TrackId::new(4));
+        assert_eq!(players.remove_range(guild, 1, 3), None);
+        assert_eq!(players.remove_range(guild, 1, 2), Some(2));
+        assert_eq!(players.snapshot(guild).now_playing.unwrap().id, TrackId::new(1));
+        assert_eq!(players.snapshot(guild).queue[0].id, TrackId::new(4));
+        assert!(!players.discard_before(guild, 2));
+        assert!(players.discard_before(guild, 1));
+    }
+
+    #[test]
+    fn clear_preserves_current_track_and_loop_mode() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        players.enqueue(guild, track(1, "current"));
+        players.enqueue(guild, track(2, "next"));
+        players.start_next(guild);
+        players.set_loop_mode(guild, LoopMode::Track);
+        assert_eq!(players.clear_queued(guild), 1);
+        assert_eq!(players.snapshot(guild).now_playing.unwrap().id, TrackId::new(1));
+        assert_eq!(players.loop_mode(guild), LoopMode::Track);
+        assert_eq!(players.clear_queued(guild), 0);
+    }
+
+    #[test]
+    fn skip_votes_are_unique_and_reset_on_track_completion() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        players.enqueue(guild, track(1, "current"));
+        players.start_next(guild);
+        players.set_loop_mode(guild, LoopMode::Track);
+        let first = UserId::new(1);
+        let second = UserId::new(2);
+        let third = UserId::new(3);
+        let eligible = [first, second, third].into_iter().collect();
+        assert_eq!(players.vote_skip(guild, first, &eligible), Some((TrackId::new(1), 1, 2)));
+        assert_eq!(players.vote_skip(guild, first, &eligible), Some((TrackId::new(1), 1, 2)));
+        assert_eq!(players.vote_skip(guild, second, &eligible), Some((TrackId::new(1), 2, 2)));
+        assert!(players.skip_vote_ready(guild, TrackId::new(1), 2));
+        players.complete_current(guild, TrackId::new(1));
+        players.start_next(guild);
+        assert!(!players.skip_vote_ready(guild, TrackId::new(1), 2));
     }
 
     #[test]

@@ -6,7 +6,13 @@ use super::ui::{self, ReplyUi};
 use crate::state::AppState;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![ping, health, voice, help]
+    commands![ping, health, voice, help, version]
+}
+
+#[command(description = "Show Sonoryn's version")]
+pub(crate) async fn version(ctx: Context<AppState>) -> Result<()> {
+    ctx.reply_status(format!("Sonoryn **{}** — native Rust audio.", env!("CARGO_PKG_VERSION"))).await?;
+    Ok(())
 }
 
 #[command(description = "Check whether Sonoryn is online")]
@@ -79,18 +85,18 @@ pub(crate) async fn help(ctx: Context<AppState>) -> Result<()> {
         "Join a voice channel and use `/play` to search for a song or paste a URL.",
     );
     embed.fields = vec![
-        ui::section("Listen", "`/play` · `/nowplaying`"),
+        ui::section("Listen", "`/play` · `/superplay` · `/nowplaying` · `/np`"),
         ui::section(
             "Playback",
-            "`/pause` · `/resume` · `/skip` · `/previous` · `/stop` · `/seek` · `/volume`",
+            "`/pause` · `/resume` · `/skip` · `/voteskip` · `/previous` · `/stop` · `/seek` · `/volume` · `/autopause`",
         ),
         ui::section(
             "Queue",
-            "`/queue` · `/queue-page` · `/remove` · `/move` · `/shuffle` · `/loop` · `/history`",
+            "`/queue` · `/queue-page` · `/remove` · `/clear` · `/move` · `/shuffle` · `/loop` · `/repeat` · `/history`",
         ),
         ui::section(
             "Voice and status",
-            "`/join` · `/leave` · `/voice` · `/ping` · `/health`",
+            "`/join` · `/summon` · `/leave` · `/voice` · `/ping` · `/health` · `/version` · `/managesources`",
         ),
     ];
     ctx.reply_ephemeral_embed(embed).await?;

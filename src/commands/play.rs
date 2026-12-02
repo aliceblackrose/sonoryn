@@ -23,7 +23,7 @@ const AUTOCOMPLETE_CHOICE_NAME_LIMIT: usize = 100;
 const ERROR_MESSAGE_LIMIT: usize = 240;
 
 pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![play]
+    commands![play, superplay]
 }
 
 #[autocomplete]
@@ -74,11 +74,65 @@ pub(crate) async fn play(
     panel::reply_card(&ctx, embed, panel::launch_buttons()).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    End,
+    Next,
+    Jump,
+}
+
+#[command(description = "Play next, jump to a song, or reorder a playlist", guild_only)]
+pub(crate) async fn superplay(
+    ctx: Context<AppState>,
+    #[description = "Special playback mode"]
+    #[choice(name = "Next", value = "next")]
+    #[choice(name = "Jump", value = "jump")]
+    #[choice(name = "All playlist tracks", value = "all")]
+    #[choice(name = "Reverse playlist", value = "reverse")]
+    #[choice(name = "Shuffle playlist", value = "shuffle")]
+    mode: String,
+    #[description = "Song query or playlist URL"]
+    #[min_length = 1]
+    #[max_length = 500]
+    query: String,
+) -> Result<()> {
+    match mode.as_str() {
+        "next" | "jump" => {
+            ctx.defer_ephemeral().await?;
+            let placement = if mode == "next" { Placement::Next } else { Placement::Jump };
+            let embed = enqueue_card_with_placement(ctx.data(), ctx.interaction(), query, placement).await;
+            panel::reply_card(&ctx, embed, panel::launch_buttons()).await
+        }
+        "all" | "reverse" | "shuffle" => {
+            let order = match mode.as_str() {
+                "reverse" => super::playlist::PlaylistOrder::Reverse,
+                "shuffle" => super::playlist::PlaylistOrder::Shuffle,
+                _ => super::playlist::PlaylistOrder::Normal,
+            };
+            super::playlist::enqueue_playlist(ctx, query, Some(25), order).await
+        }
+        _ => {
+            use super::ui::ReplyUi;
+            ctx.reply_status("Unknown playback mode.").await?;
+            Ok(())
+        }
+    }
+}
+
 /// Shared by slash commands and the track-entry modal.
 pub(super) async fn enqueue_card(
     state: &AppState,
     interaction: &Interaction,
     query: String,
+) -> Embed {
+    enqueue_card_with_placement(state, interaction, query, Placement::End).await
+}
+
+async fn enqueue_card_with_placement(
+    state: &AppState,
+    interaction: &Interaction,
+    query: String,
+    placement: Placement,
 ) -> Embed {
     let notice = |message: String| ui::notice("Add track", message);
     let Some(guild_id) = interaction.guild_id else {
@@ -97,6 +151,9 @@ pub(super) async fn enqueue_card(
         Ok(request) => request,
         Err(message) => return notice(message.to_owned()),
     };
+    if !state.player_manager.read().await.settings(guild_id).allows(request.input()) {
+        return notice("That source is disabled in this server.".to_owned());
+    }
     let resolved = match state.resolver.resolve(&request).await {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -131,12 +188,27 @@ pub(super) async fn enqueue_card(
     }
     let (track, queue_position) = {
         let mut players = state.player_manager.write().await;
+        let settings = players.settings(guild_id);
+        if !settings.allows(request.input()) || !settings.allows(&resolved.metadata.webpage_url) {
+            return notice("That source is disabled in this server.".to_owned());
+        }
         if !players.can_enqueue(guild_id, 1) {
             return notice(QUEUE_CAPACITY_MESSAGE.to_owned());
         }
-        players.enqueue_resolved(guild_id, request, RequestedBy::new(user_id), resolved)
+        let (track, position) = players.enqueue_resolved(guild_id, request, RequestedBy::new(user_id), resolved);
+        if placement == Placement::Next {
+            players.prioritize_queued(guild_id, track.id);
+            (track, 1)
+        } else {
+            (track, position)
+        }
     };
-    match playback_control(state, guild_id, channel_id, PlaybackAction::Wake).await {
+    let action = if placement == Placement::Jump {
+        PlaybackAction::Jump { track_id: track.id }
+    } else {
+        PlaybackAction::Wake
+    };
+    match playback_control(state, guild_id, channel_id, action).await {
         PlaybackControlResult::Accepted => {
             let snapshot = state.player_manager.read().await.snapshot(guild_id);
             if snapshot
