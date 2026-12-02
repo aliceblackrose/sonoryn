@@ -13,6 +13,8 @@ use super::super::{DecodeError, DecodeOptions, EncodedOpusFrame, LiveVolume};
 const RATE: u32 = 48_000;
 const CHUNK: usize = 1024;
 const FRAME: usize = 960;
+const DEFAULT_OPUS_COMPLEXITY: i32 = 6;
+const PACKET_CAPACITY: usize = 4000;
 pub(super) type Message = Result<Option<EncodedOpusFrame>, DecodeError>;
 
 pub(super) struct Pcm<'a> {
@@ -26,6 +28,7 @@ pub(super) struct Pcm<'a> {
     skip: u64,
     volume: &'a LiveVolume,
     frame: Vec<f32>,
+    packet: [u8; PACKET_CAPACITY],
     sender: &'a mpsc::Sender<Message>,
     cancel: &'a AtomicBool,
 }
@@ -44,6 +47,7 @@ impl<'a> Pcm<'a> {
         let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio)
             .map_err(|_| DecodeError::Native("Opus encoder initialization failed"))?;
         encoder.bitrate_bps = 96_000;
+        encoder.complexity = opus_complexity(std::env::var("SONORYN_OPUS_COMPLEXITY").ok().as_deref());
         let resampler = if rate == RATE {
             None
         } else {
@@ -80,6 +84,7 @@ impl<'a> Pcm<'a> {
             skip,
             volume,
             frame: Vec::with_capacity(FRAME * 2),
+            packet: [0; PACKET_CAPACITY],
             sender,
             cancel,
         })
@@ -152,12 +157,11 @@ impl<'a> Pcm<'a> {
         // Read the current gain once per packet, as late as possible before
         // encoding. Already queued packets drain at the previous gain.
         apply_volume(&mut self.frame, self.volume);
-        let mut packet = vec![0; 4000];
         let len = self
             .encoder
-            .encode(&self.frame, FRAME, &mut packet)
+            .encode(&self.frame, FRAME, &mut self.packet)
             .map_err(|_| DecodeError::Native("Opus encoding failed"))?;
-        packet.truncate(len);
+        let packet = self.packet[..len].to_vec();
         if opus_pure::packet::samples_48k(&packet).ok() != Some(FRAME) {
             return Err(DecodeError::Native("invalid encoded frame duration"));
         }
@@ -192,6 +196,14 @@ impl<'a> Pcm<'a> {
     }
 }
 
+// Read once per decoder, not on the per-packet hot path.
+fn opus_complexity(value: Option<&str>) -> i32 {
+    value
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|value| (0..=10).contains(value))
+        .unwrap_or(DEFAULT_OPUS_COMPLEXITY)
+}
+
 fn apply_volume(samples: &mut [f32], volume: &LiveVolume) {
     let gain = f32::from(volume.percent()) / 100.0;
     for sample in samples {
@@ -201,7 +213,17 @@ fn apply_volume(samples: &mut [f32], volume: &LiveVolume) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveVolume, apply_volume};
+    use super::{LiveVolume, apply_volume, opus_complexity};
+
+    #[test]
+    fn opus_complexity_defaults_and_validates_bounds() {
+        for value in [None, Some(""), Some("bad"), Some("-1"), Some("11")] {
+            assert_eq!(opus_complexity(value), 6);
+        }
+        for value in [0, 5, 9, 10] {
+            assert_eq!(opus_complexity(Some(&value.to_string())), value);
+        }
+    }
 
     #[test]
     fn consecutive_packets_use_updated_gain_including_mute() {
