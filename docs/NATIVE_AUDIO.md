@@ -69,3 +69,7 @@ the scripts default to main, with `SONORYN_REF` available to select a branch.
 The voice worker uses a 25-frame channel and a bounded 25-frame startup/underrun reserve, 20 ms position accounting,
 voice pacing, DAVE protection, bounded recovery and stall timeout. Tests must
 use authorized media or local fixtures.
+
+## Voice transport recovery
+
+On a recoverable voice transport failure, the manager retains the current queue and playback checkpoint, leaves the failed session and schedules a fresh voice rendezvous. Up to five reconnect attempts use 1, 2, 4, 8 and 16 second backoff; a worker surviving at least 60 seconds resets the retry budget. A new DAVE session is negotiated before restoring the matching track position, pause state and volume. Known terminal close codes, explicit leave and shutdown do not retry; stop during scheduled backoff cancels the retry. The original driver error is retained where available. This is fresh-session recovery, not Voice Gateway RESUME, and cannot guarantee uninterrupted audio during a transport outage.
