@@ -58,3 +58,7 @@ the scripts default to main, with `SONORYN_REF` available to select a branch.
 The voice worker retains its two-frame channel, 20 ms position accounting,
 voice pacing, DAVE protection, bounded recovery and stall timeout. Tests must
 use authorized media or local fixtures.
+
+## Experimental gapless transitions
+
+The voice worker may prepare one next track per guild near the end of a known-duration track, with four speculative decoders allowed globally. On successful natural completion it revalidates the next track against the authoritative queue and retains speaking state and frame pacing only when a prepared encoded frame is ready. Failed preparation falls back to normal startup. Individual tracks are still encoded independently and final partial PCM frames may be padded; sample-accurate album continuity is not guaranteed.

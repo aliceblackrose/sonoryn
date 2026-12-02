@@ -218,6 +218,22 @@ impl PlayerManager {
         Some(track)
     }
 
+    /// Predicts the next track on natural completion without modifying the queue.
+    /// The caller must revalidate against start_next before using prepared audio.
+    #[must_use]
+    pub fn next_after_completion(&self, guild_id: GuildId, track_id: TrackId) -> Option<Track> {
+        let player = self.players.get(&guild_id)?;
+        let current = player
+            .now_playing
+            .as_ref()
+            .filter(|track| track.id == track_id)?;
+        match player.loop_mode {
+            LoopMode::Track => Some(current.clone()),
+            LoopMode::Off => player.queue.front().cloned(),
+            LoopMode::Queue => player.queue.front().or(Some(current)).cloned(),
+        }
+    }
+
     /// Clears the current track only when the completing worker still owns it.
     ///
     /// Matching by `TrackId` prevents a stale decoder task from clearing a newer
@@ -443,6 +459,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             [TrackId::new(2), TrackId::new(1)]
         );
+    }
+
+    #[test]
+    fn lookahead_respects_loop_modes_and_queue_edits() {
+        let guild = GuildId::new(42);
+        let mut players = PlayerManager::new();
+        let first = track(1, "first");
+        let second = track(2, "second");
+        let third = track(3, "third");
+        players.enqueue(guild, first.clone());
+        players.enqueue(guild, second.clone());
+        players.enqueue(guild, third.clone());
+        players.start_next(guild).expect("current");
+        let before = players.snapshot(guild);
+        assert_eq!(players.next_after_completion(guild, first.id), Some(second));
+        assert_eq!(players.snapshot(guild), before);
+        assert_eq!(players.next_after_completion(guild, third.id), None);
+
+        players.move_queued(guild, 1, 0).expect("reorder");
+        assert_eq!(
+            players.next_after_completion(guild, first.id),
+            Some(third.clone())
+        );
+        players.set_loop_mode(guild, LoopMode::Track);
+        assert_eq!(
+            players.next_after_completion(guild, first.id),
+            Some(first.clone())
+        );
+        players.set_loop_mode(guild, LoopMode::Queue);
+        assert_eq!(players.next_after_completion(guild, first.id), Some(third));
+        players.remove_queued(guild, 0).expect("remove third");
+        players.remove_queued(guild, 0).expect("remove second");
+        assert_eq!(
+            players.next_after_completion(guild, first.id),
+            Some(first.clone())
+        );
+        players.set_loop_mode(guild, LoopMode::Off);
+        assert_eq!(players.next_after_completion(guild, first.id), None);
     }
 
     #[test]
