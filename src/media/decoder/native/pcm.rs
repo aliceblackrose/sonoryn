@@ -47,7 +47,8 @@ impl<'a> Pcm<'a> {
         let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio)
             .map_err(|_| DecodeError::Native("Opus encoder initialization failed"))?;
         encoder.bitrate_bps = 96_000;
-        encoder.complexity = opus_complexity(std::env::var("SONORYN_OPUS_COMPLEXITY").ok().as_deref());
+        encoder.complexity =
+            opus_complexity(std::env::var("SONORYN_OPUS_COMPLEXITY").ok().as_deref());
         let resampler = if rate == RATE {
             None
         } else {
