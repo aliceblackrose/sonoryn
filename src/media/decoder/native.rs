@@ -217,9 +217,10 @@ fn decode(
             }
             let capacity = decoded.capacity();
             let channels = spec.channels.count();
-            if sample_buffer.as_ref().is_none_or(|(previous, count, _)| {
-                *previous < capacity || *count != channels
-            }) {
+            if sample_buffer
+                .as_ref()
+                .is_none_or(|(previous, count, _)| *previous < capacity || *count != channels)
+            {
                 sample_buffer = Some((
                     capacity,
                     channels,
