@@ -20,6 +20,10 @@ const ORIGIN: &str = "https://www.youtube.com";
 // Request the HLS-capable web player profile when the watch page has no
 // reachable stream. Keep the client version from YouTube's own page config.
 const HLS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
+// This player profile can return direct HTTPS formats independently of web HLS.
+const DIRECT_CLIENT_VERSION: &str = "1.02";
+const DIRECT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const UNKNOWN_PLAYABILITY_REASON: &str = "YouTube supplied no recognized explanation";
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PAGE_BYTES: usize = 6 * 1024 * 1024;
 static REQUEST_SLOTS: Semaphore = Semaphore::const_new(4);
@@ -97,10 +101,26 @@ impl YouTubeResolver {
             .read(
                 self.client
                     .post(format!("{ORIGIN}/youtubei/v1/player"))
+                    .timeout(Duration::from_secs(4))
                     .header(reqwest::header::USER_AGENT, HLS_USER_AGENT)
                     .header(reqwest::header::ORIGIN, ORIGIN)
                     .header(reqwest::header::REFERER, format!("{ORIGIN}/watch?v={id}"))
                     .json(&json!({"context": context, "videoId": id})),
+            )
+            .await?;
+        Ok(serde_json::from_slice(&response)?)
+    }
+
+    async fn direct_player(&self, id: &str) -> Result<PlayerResponse, ResolveError> {
+        let response = self
+            .read(
+                self.client
+                    .post(format!("{ORIGIN}/youtubei/v1/player"))
+                    .timeout(Duration::from_secs(4))
+                    .header(reqwest::header::USER_AGENT, DIRECT_USER_AGENT)
+                    .header("X-YouTube-Client-Name", "101")
+                    .header("X-YouTube-Client-Version", DIRECT_CLIENT_VERSION)
+                    .json(&direct_player_body(id)),
             )
             .await?;
         Ok(serde_json::from_slice(&response)?)
@@ -166,17 +186,37 @@ impl YouTubeResolver {
         };
         // A public watch page can contain metadata but omit browser-playable
         // media URLs. Ask YouTube for the alternate player response once.
-        match self.web_player(&id, &page).await {
-            Ok(player) => {
-                player.details(&id, "HLS player")?;
-                self.probe_streams(player.streams, Some(HLS_USER_AGENT))
+        let web_error = match self.web_player(&id, &page).await {
+            Ok(player) => match player.details(&id, "HLS player") {
+                Ok(_) => match self
+                    .probe_streams(player.streams, Some(HLS_USER_AGENT))
                     .await
-            }
+                {
+                    Ok(media) => return Ok(media),
+                    Err(error) => error,
+                },
+                Err(error)
+                    if player
+                        .playability_status
+                        .as_ref()
+                        .is_some_and(PlayabilityStatus::allows_player_fallback) =>
+                {
+                    error
+                }
+                Err(error) => return Err(error),
+            },
             Err(error) => {
-                tracing::debug!(%error, "YouTube player fallback request failed");
-                Err(primary_error)
+                tracing::debug!(%error, "YouTube HLS player request failed");
+                primary_error
             }
-        }
+        };
+
+        let player = self.direct_player(&id).await.inspect_err(|error| {
+            tracing::debug!(%web_error, %error, "YouTube direct-stream player request failed");
+        })?;
+        player.details(&id, "direct-stream player")?;
+        self.probe_streams(player.streams, Some(DIRECT_USER_AGENT))
+            .await
     }
 
     async fn probe_streams(
@@ -319,6 +359,22 @@ fn embedded_json<T: serde::de::DeserializeOwned>(
     ))
 }
 
+fn direct_player_body(id: &str) -> Value {
+    json!({
+        "context": {"client": {
+            "clientName": "VISIONOS",
+            "clientVersion": DIRECT_CLIENT_VERSION,
+            "deviceMake": "Apple",
+            "deviceModel": "RealityDevice17,1",
+            "osName": "visionOS",
+            "osVersion": "26.5.23O471",
+            "userAgent": DIRECT_USER_AGENT,
+            "hl": "en"
+        }},
+        "videoId": id
+    })
+}
+
 fn hls_client_context(page: &[u8]) -> Option<Value> {
     let marker = b"ytcfg.set(";
     for (index, _) in page
@@ -386,13 +442,13 @@ impl PlayabilityStatus {
         } else if self.status == "LIVE_STREAM_OFFLINE" {
             "live stream is offline"
         } else {
-            "YouTube supplied no recognized explanation"
+            UNKNOWN_PLAYABILITY_REASON
         }
     }
 
     fn allows_player_fallback(&self) -> bool {
         matches!(self.status.as_str(), "ERROR" | "UNPLAYABLE")
-            && self.explanation() == "YouTube supplied no recognized explanation"
+            && self.explanation() == UNKNOWN_PLAYABILITY_REASON
     }
 
     fn refusal(&self, stage: &'static str) -> ResolveError {
@@ -766,6 +822,32 @@ mod tests {
         }))
         .unwrap();
         assert!(status.allows_player_fallback());
+    }
+
+    #[test]
+    fn direct_player_requests_and_validates_the_same_video() {
+        let request = direct_player_body(VIDEO_ID);
+        assert_eq!(request["videoId"], VIDEO_ID);
+        assert_eq!(request["context"]["client"]["clientName"], "VISIONOS");
+
+        let player: PlayerResponse = serde_json::from_value(json!({
+            "playabilityStatus":{"status":"OK"},
+            "videoDetails":{"videoId":VIDEO_ID,"title":"Track"},
+            "streamingData":{"adaptiveFormats":[{
+                "mimeType":"audio/mp4; codecs=mp4a.40.2",
+                "url":"https://media.googlevideo.com/videoplayback"
+            }]}
+        }))
+        .unwrap();
+        assert!(
+            player
+                .details("anotherId01", "direct-stream player")
+                .is_err()
+        );
+        assert!(player.details(VIDEO_ID, "direct-stream player").is_ok());
+        let candidates = player.streams.unwrap().candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].container, MediaContainer::Mp4);
     }
 
     #[test]
