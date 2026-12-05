@@ -5,9 +5,9 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, RequestBuilder, Url, redirect::Policy};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{sync::Semaphore, time::timeout};
 
 use super::{
@@ -17,6 +17,9 @@ use super::{
 
 const BACKEND: &str = "youtube";
 const ORIGIN: &str = "https://www.youtube.com";
+// Request the HLS-capable web player profile when the watch page has no
+// reachable stream. Keep the client version from YouTube's own page config.
+const HLS_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_PAGE_BYTES: usize = 6 * 1024 * 1024;
 static REQUEST_SLOTS: Semaphore = Semaphore::const_new(4);
@@ -51,14 +54,12 @@ impl YouTubeResolver {
         })
     }
 
-    async fn page(&self, url: Url) -> Result<Vec<u8>, ResolveError> {
+    async fn read(&self, request: RequestBuilder) -> Result<Vec<u8>, ResolveError> {
         let _permit = REQUEST_SLOTS
             .acquire()
             .await
             .map_err(|_| backend_failed("resolver unavailable"))?;
-        let mut response = self
-            .client
-            .get(url)
+        let mut response = request
             .send()
             .await
             .map_err(|_| backend_failed("YouTube page request failed"))?;
@@ -82,11 +83,27 @@ impl YouTubeResolver {
         Ok(page)
     }
 
-    async fn watch(&self, id: &str) -> Result<PlayerResponse, ResolveError> {
+    async fn watch_page(&self, id: &str) -> Result<Vec<u8>, ResolveError> {
         let url = Url::parse_with_params(&format!("{ORIGIN}/watch"), [("v", id), ("hl", "en")])
             .expect("valid YouTube watch URL");
-        let page = self.page(url).await?;
-        embedded_json(&page, b"ytInitialPlayerResponse")
+        self.read(self.client.get(url)).await
+    }
+
+    async fn web_player(&self, id: &str, page: &[u8]) -> Result<PlayerResponse, ResolveError> {
+        let context = hls_client_context(page).ok_or_else(|| {
+            backend_failed("YouTube watch page did not include web player configuration")
+        })?;
+        let response = self
+            .read(
+                self.client
+                    .post(format!("{ORIGIN}/youtubei/v1/player"))
+                    .header(reqwest::header::USER_AGENT, HLS_USER_AGENT)
+                    .header(reqwest::header::ORIGIN, ORIGIN)
+                    .header(reqwest::header::REFERER, format!("{ORIGIN}/watch?v={id}"))
+                    .json(&json!({"context": context, "videoId": id})),
+            )
+            .await?;
+        Ok(serde_json::from_slice(&response)?)
     }
 
     async fn resolve_many(
@@ -102,7 +119,7 @@ impl YouTubeResolver {
                     [("search_query", query.as_str()), ("hl", "en")],
                 )
                 .expect("valid YouTube search URL");
-                let page = self.page(url).await?;
+                let page = self.read(self.client.get(url)).await?;
                 let data: Value = embedded_json(&page, b"ytInitialData")?;
                 let mut tracks = Vec::new();
                 collect_videos(
@@ -115,7 +132,11 @@ impl YouTubeResolver {
                 }
                 Ok(tracks)
             }
-            Target::Video(id) => Ok(vec![self.watch(&id).await?.metadata(&id)?]),
+            Target::Video(id) => {
+                let page = self.watch_page(&id).await?;
+                let player: PlayerResponse = embedded_json(&page, b"ytInitialPlayerResponse")?;
+                Ok(vec![player.metadata(&id)?])
+            }
             Target::Playlist(_) => Err(backend_failed(
                 "YouTube playlist expansion is not supported",
             )),
@@ -126,18 +147,53 @@ impl YouTubeResolver {
         let Target::Video(id) = target(&track.locator, false)? else {
             return Err(ResolveError::InvalidMediaUrl);
         };
-        let player = self.watch(&id).await?;
+        let page = self.watch_page(&id).await?;
+        let player: PlayerResponse = embedded_json(&page, b"ytInitialPlayerResponse")?;
         player.details(&id)?;
-        let streams = player
-            .streams
-            .ok_or_else(|| backend_failed("YouTube did not expose playback streams"))?;
+        let primary = self.probe_streams(player.streams, None).await;
+        let Err(primary_error) = primary else {
+            return primary;
+        };
+        // A public watch page can contain metadata but omit browser-playable
+        // media URLs. Ask YouTube for the alternate player response once.
+        match self.web_player(&id, &page).await {
+            Ok(player) => {
+                player.details(&id)?;
+                self.probe_streams(player.streams, Some(HLS_USER_AGENT))
+                    .await
+            }
+            Err(error) => {
+                tracing::debug!(%error, "YouTube player fallback request failed");
+                Err(primary_error)
+            }
+        }
+    }
+
+    async fn probe_streams(
+        &self,
+        streams: Option<Streams>,
+        user_agent: Option<&str>,
+    ) -> Result<PlayableMedia, ResolveError> {
+        let streams =
+            streams.ok_or_else(|| backend_failed("YouTube did not expose playback streams"))?;
+        let has_ciphered = streams
+            .formats
+            .iter()
+            .chain(&streams.adaptive_formats)
+            .any(|format| format.signature_cipher.is_some() || format.cipher.is_some());
         let mut last_error = None;
-        for media in streams.candidates() {
+        for mut media in streams.candidates() {
             let _permit = REQUEST_SLOTS
                 .acquire()
                 .await
                 .map_err(|_| backend_failed("resolver unavailable"))?;
-            let mut request = self.client.get(&media.url).timeout(Duration::from_secs(4));
+            let mut request = self.client.get(&media.url).timeout(Duration::from_secs(2));
+            if let Some(user_agent) = user_agent {
+                request = request.header(reqwest::header::USER_AGENT, user_agent);
+                media
+                    .http_headers
+                    .push(("user-agent".to_owned(), user_agent.to_owned()));
+            }
             if media.delivery == MediaDelivery::Direct {
                 request = request.header(reqwest::header::RANGE, "bytes=0-0");
             }
@@ -152,7 +208,13 @@ impl YouTubeResolver {
             }
         }
         Err(last_error.unwrap_or_else(|| {
-            backend_failed("YouTube did not expose a compatible direct audio or HLS stream")
+            if has_ciphered {
+                backend_failed(
+                    "YouTube returned ciphered URLs without a compatible direct or HLS stream",
+                )
+            } else {
+                backend_failed("YouTube did not expose a compatible direct audio or HLS stream")
+            }
         }))
     }
 }
@@ -247,6 +309,36 @@ fn embedded_json<T: serde::de::DeserializeOwned>(
     ))
 }
 
+fn hls_client_context(page: &[u8]) -> Option<Value> {
+    let marker = b"ytcfg.set(";
+    for (index, _) in page
+        .windows(marker.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == marker)
+    {
+        let Some(Ok(config)) = serde_json::Deserializer::from_slice(&page[index + marker.len()..])
+            .into_iter::<Value>()
+            .next()
+        else {
+            continue;
+        };
+        let mut context = config.get("INNERTUBE_CONTEXT").cloned().unwrap_or_default();
+        let Some(client) = context.get_mut("client").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if client.get("clientName").and_then(Value::as_str) == Some("WEB")
+            && client
+                .get("clientVersion")
+                .and_then(Value::as_str)
+                .is_some()
+        {
+            client.insert("userAgent".to_owned(), json!(HLS_USER_AGENT));
+            return Some(context);
+        }
+    }
+    None
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PlayerResponse {
@@ -330,11 +422,12 @@ struct Streams {
 #[serde(rename_all = "camelCase")]
 struct Format {
     url: Option<String>,
+    signature_cipher: Option<String>,
+    cipher: Option<String>,
     mime_type: String,
     #[serde(default)]
     bitrate: u64,
     audio_track: Option<AudioTrack>,
-    audio_quality: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -360,11 +453,8 @@ impl Streams {
                 let (rank, container) = match format.mime_type.split(';').next()? {
                     "audio/webm" if format.mime_type.contains("opus") => (3, MediaContainer::Webm),
                     "audio/mp4" if format.mime_type.contains("mp4a") => (2, MediaContainer::Mp4),
-                    "video/mp4"
-                        if format.audio_quality.is_some() && format.mime_type.contains("mp4a") =>
-                    {
-                        (1, MediaContainer::Mp4)
-                    }
+                    "video/webm" if format.mime_type.contains("opus") => (1, MediaContainer::Webm),
+                    "video/mp4" if format.mime_type.contains("mp4a") => (1, MediaContainer::Mp4),
                     _ => return None,
                 };
                 Some((
@@ -380,7 +470,7 @@ impl Streams {
             .map(|url| PlayableMedia::new(url).with_delivery(MediaDelivery::Hls));
         direct
             .into_iter()
-            .take(3)
+            .take(2)
             .map(|(_, media)| media)
             .chain(hls)
             .collect()
@@ -590,6 +680,20 @@ mod tests {
     use super::*;
 
     const VIDEO_ID: &str = "dQw4w9WgXcQ";
+
+    #[test]
+    fn reads_web_player_profile_from_page_configuration() {
+        let page = br#"<script>
+            ytcfg.set({"other": true});
+            ytcfg.set({"INNERTUBE_CONTEXT":{"client":{"clientName":"WEB",
+                "clientVersion":"2.20261201.00.00","visitorData":"fixture"}}});
+        </script>"#;
+        let context = hls_client_context(page).unwrap();
+        assert_eq!(context["client"]["clientVersion"], "2.20261201.00.00");
+        assert_eq!(context["client"]["visitorData"], "fixture");
+        assert_eq!(context["client"]["userAgent"], HLS_USER_AGENT);
+        assert!(hls_client_context(b"ytcfg.set({})").is_none());
+    }
 
     #[test]
     fn reads_embedded_search_results_in_order_with_a_limit() {

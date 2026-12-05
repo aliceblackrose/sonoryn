@@ -173,7 +173,7 @@ Queue positions are one-based and refer only to the queued entries under **Queue
 | Seeking and HLS playback | Limited by media format and source compatibility |
 | Production deployment and sharding | Not ready |
 
-The resolver uses YouTube’s public search and watch pages. Playback requires a direct Opus or AAC URL or a compatible HLS manifest exposed by the page. Videos that only expose ciphered URLs or require sign-in are unsupported. Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
+The resolver uses YouTube’s public search and watch pages and can request an HLS-capable player response when the initial page has no usable audio URL. Playback requires a direct Opus or AAC URL or a compatible HLS manifest exposed by the page. Videos that only expose ciphered URLs or require sign-in are unsupported. Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
 
 ## Configuration
 
