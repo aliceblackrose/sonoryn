@@ -16,7 +16,7 @@ use reqwest::{
 use symphonia::core::io::MediaSource;
 
 use super::super::DecodeError;
-use crate::media::{PlayableMedia, youtube::valid_media_url};
+use crate::media::{PlayableMedia, soundcloud::valid_media_url};
 
 const CHUNK: u64 = 256 * 1024;
 

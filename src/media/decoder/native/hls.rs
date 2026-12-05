@@ -12,16 +12,16 @@ use std::{
     time::Duration,
 };
 
-use m3u8_rs::{AlternativeMediaType, MasterPlaylist, MediaPlaylist, Playlist};
+use m3u8_rs::{AlternativeMediaType, ByteRange, MasterPlaylist, MediaPlaylist, Playlist};
 use reqwest::{
     Url,
     blocking::Client,
-    header::{ACCEPT_ENCODING, HeaderMap, HeaderName, HeaderValue, RANGE},
+    header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE},
 };
 use symphonia::core::io::MediaSource;
 
 use super::super::{DecodeError, DecodeOptions};
-use crate::media::{PlayableMedia, youtube::valid_media_url};
+use crate::media::{PlayableMedia, soundcloud::valid_media_url};
 
 const MAX_MANIFEST: usize = 512 * 1024;
 const MAX_SEGMENT: usize = 8 * 1024 * 1024;
@@ -77,22 +77,37 @@ impl Fetcher {
         })
     }
 
-    fn get(&self, url: &Url, limit: usize) -> Result<(Url, Vec<u8>), DecodeError> {
-        if self.cancel.load(Ordering::Relaxed) || !valid_media_url(url.as_str()) {
+    fn get(&self, resource: &Resource, limit: usize) -> Result<(Url, Vec<u8>), DecodeError> {
+        if self.cancel.load(Ordering::Relaxed) || !valid_media_url(resource.url.as_str()) {
             return Err(DecodeError::Native("HLS cancelled or untrusted URL"));
         }
-        let response = self
+        let mut request = self
             .client
-            .get(url.clone())
-            .headers(self.headers.clone())
+            .get(resource.url.clone())
+            .headers(self.headers.clone());
+        if let Some((start, end)) = resource.range {
+            if end - start >= limit as u64 {
+                return Err(DecodeError::Native("HLS range exceeds segment limit"));
+            }
+            request = request.header(RANGE, format!("bytes={start}-{end}"));
+        }
+        let response = request
             .send()
             .map_err(|_| DecodeError::Native("HLS HTTP request failed"))?;
         let code = response.status().as_u16();
-        if code != 200 {
-            if code >= 400 {
-                self.status.store(code, Ordering::Relaxed);
-                return Err(DecodeError::MediaHttpStatus(code));
+        if code >= 400 {
+            self.status.store(code, Ordering::Relaxed);
+            return Err(DecodeError::MediaHttpStatus(code));
+        }
+        if let Some((start, end)) = resource.range {
+            let range = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok());
+            if code != 206 || !range.is_some_and(|range| matches_range(range, start, end)) {
+                return Err(DecodeError::Native("unexpected HLS byte range response"));
             }
+        } else if code != 200 {
             return Err(DecodeError::Native("unexpected HLS HTTP status"));
         }
         let resolved = response.url().clone();
@@ -104,11 +119,23 @@ impl Fetcher {
         if bytes.is_empty() || bytes.len() > limit {
             return Err(DecodeError::Native("empty or oversized HLS response"));
         }
+        if resource
+            .range
+            .is_some_and(|(start, end)| bytes.len() as u64 != end - start + 1)
+        {
+            return Err(DecodeError::Native("incomplete HLS byte range"));
+        }
         Ok((resolved, bytes))
     }
 
     fn playlist(&self, url: &Url) -> Result<(Url, Playlist), DecodeError> {
-        let (resolved, bytes) = self.get(url, MAX_MANIFEST)?;
+        let (resolved, bytes) = self.get(
+            &Resource {
+                url: url.clone(),
+                range: None,
+            },
+            MAX_MANIFEST,
+        )?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| DecodeError::Native("invalid HLS manifest encoding"))?;
         if text.lines().any(|line| {
@@ -164,9 +191,57 @@ fn audio_uri(master: &MasterPlaylist) -> Result<&str, DecodeError> {
         .ok_or(DecodeError::Native("no supported HLS audio rendition"))
 }
 
+fn matches_range(header: &str, start: u64, end: u64) -> bool {
+    let Some((range, total)) = header
+        .strip_prefix("bytes ")
+        .and_then(|header| header.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((actual_start, actual_end)) = range.split_once('-') else {
+        return false;
+    };
+    actual_start.parse() == Ok(start)
+        && actual_end.parse() == Ok(end)
+        && (total == "*" || total.parse::<u64>().is_ok_and(|length| length > end))
+}
+
+#[derive(PartialEq, Eq)]
+struct Resource {
+    url: Url,
+    range: Option<(u64, u64)>,
+}
+
+impl Resource {
+    fn new(
+        url: Url,
+        range: Option<&ByteRange>,
+        previous: Option<&Self>,
+    ) -> Result<Self, DecodeError> {
+        let range = range
+            .map(|range| {
+                let start = range
+                    .offset
+                    .or_else(|| {
+                        let previous = previous.filter(|previous| previous.url == url)?;
+                        previous.range?.1.checked_add(1)
+                    })
+                    .ok_or(DecodeError::Native("missing HLS byte range offset"))?;
+                let end = range
+                    .length
+                    .checked_sub(1)
+                    .and_then(|length| start.checked_add(length))
+                    .ok_or(DecodeError::Native("invalid HLS byte range length"))?;
+                Ok::<_, DecodeError>((start, end))
+            })
+            .transpose()?;
+        Ok(Self { url, range })
+    }
+}
+
 struct Plan {
-    map: Url,
-    segments: VecDeque<Url>,
+    map: Resource,
+    segments: VecDeque<Resource>,
     next: u64,
     end: bool,
     target: Duration,
@@ -195,31 +270,33 @@ fn plan(base: &Url, playlist: &MediaPlaylist, next: Option<u64>) -> Result<Plan,
     }
     let mut init = None;
     let mut segments = VecDeque::new();
+    let mut previous_skipped = None;
     for (index, segment) in playlist.segments.iter().enumerate() {
-        if segment.key.is_some() || segment.byte_range.is_some() || segment.discontinuity {
-            return Err(DecodeError::Native(
-                "unsupported HLS key, range or discontinuity",
-            ));
+        if segment.key.is_some() || segment.discontinuity {
+            return Err(DecodeError::Native("unsupported HLS key or discontinuity"));
         }
         if let Some(map) = &segment.map {
-            if map.byte_range.is_some() {
-                return Err(DecodeError::Native(
-                    "HLS byte-range initialization is unsupported",
-                ));
-            }
-            let url = trusted_join(base, &map.uri)?;
-            if init.as_ref().is_some_and(|old| old != &url) {
+            let resource =
+                Resource::new(trusted_join(base, &map.uri)?, map.byte_range.as_ref(), None)?;
+            if init.as_ref().is_some_and(|old| old != &resource) {
                 return Err(DecodeError::Native("HLS initialization changed"));
             }
-            init = Some(url);
+            init = Some(resource);
         }
+        let resource = Resource::new(
+            trusted_join(base, &segment.uri)?,
+            segment.byte_range.as_ref(),
+            segments.back().or(previous_skipped.as_ref()),
+        )?;
         if playlist.media_sequence + index as u64 >= first {
             if init.is_none() {
                 return Err(DecodeError::Native(
                     "HLS requires fragmented MP4 initialization",
                 ));
             }
-            segments.push_back(trusted_join(base, &segment.uri)?);
+            segments.push_back(resource);
+        } else {
+            previous_skipped = Some(resource);
         }
     }
     let map = init.ok_or(DecodeError::Native(
@@ -363,8 +440,21 @@ mod tests {
     use super::{plan, trusted_join};
 
     #[test]
+    fn plans_soundcloud_byte_range_segments() {
+        let url = Url::parse("https://cf-hls-media.sndcdn.com/media/index.m3u8").unwrap();
+        let manifest = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"audio.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:4,\n#EXT-X-BYTERANGE:200@100\naudio.mp4\n#EXTINF:4,\n#EXT-X-BYTERANGE:150\naudio.mp4\n#EXT-X-ENDLIST\n";
+        let playlist = m3u8_rs::parse_media_playlist_res(manifest).unwrap();
+        let planned = plan(&url, &playlist, None).unwrap();
+        assert_eq!(planned.map.range, Some((0, 99)));
+        assert_eq!(planned.segments[0].range, Some((100, 299)));
+        assert_eq!(planned.segments[1].range, Some((300, 449)));
+        assert!(super::matches_range("bytes 300-449/450", 300, 449));
+        assert!(!super::matches_range("bytes 301-449/450", 300, 449));
+    }
+
+    #[test]
     fn plans_fragmented_mp4_and_rejects_external_hosts() {
-        let url = Url::parse("https://r1.googlevideo.com/media/index.m3u8").unwrap();
+        let url = Url::parse("https://cf-hls-media.sndcdn.com/media/index.m3u8").unwrap();
         let manifest = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4,\nseg7.m4s\n#EXTINF:4,\nseg8.m4s\n#EXT-X-ENDLIST\n";
         let playlist = m3u8_rs::parse_media_playlist_res(manifest).unwrap();
         let planned = plan(&url, &playlist, None).unwrap();

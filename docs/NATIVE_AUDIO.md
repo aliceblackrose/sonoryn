@@ -30,7 +30,7 @@ padding, gain, packet duration and seek semantics require validation.
 
 The bounded HLS implementation handles a subset of unencrypted fragmented MP4
 playlists, trusted relative URLs, rendition selection, sequence tracking and
-limited live refresh. MPEG-TS, encrypted playlists, byte ranges, discontinuities,
+limited live refresh. MPEG-TS, encrypted playlists, discontinuities,
 low-latency HLS and live seeking are unsupported. Actual HLS fixture and live
 playback validation remain outstanding.
 

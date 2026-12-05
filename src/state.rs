@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use serde::Deserialize;
 use sonoryn::{
-    media::{TrackResolver, YouTubeResolver},
+    media::{SoundCloudResolver, TrackResolver},
     player::PlayerManager,
 };
 use talos::{ChannelId, GuildId, UserId, gateway::voice::VoiceState};
@@ -28,7 +28,7 @@ impl AppState {
             gateway_control,
             player_manager: Arc::new(RwLock::new(PlayerManager::new())),
             history_manager: Arc::new(RwLock::new(HistoryManager::new())),
-            resolver: Arc::new(YouTubeResolver::new()?),
+            resolver: Arc::new(SoundCloudResolver::new()?),
         })
     }
 }

@@ -27,7 +27,7 @@ pub enum ResolveError {
 
     #[error("resolver backend returned no matching track")]
     NoResults,
-    #[error("unsupported media source; only YouTube URLs and searches are supported")]
+    #[error("unsupported media source; only SoundCloud URLs and searches are supported")]
     UnsupportedSource,
 
     #[error("resolver output was missing required field `{field}`")]
@@ -38,13 +38,6 @@ pub enum ResolveError {
 
     #[error("resolver returned an invalid media URL")]
     InvalidMediaUrl,
-
-    #[error("YouTube {stage} refused playback ({status}): {reason}")]
-    YouTubePlaybackRefused {
-        stage: &'static str,
-        status: String,
-        reason: &'static str,
-    },
 
     #[error("media server returned HTTP {0}")]
     MediaHttpStatus(u16),

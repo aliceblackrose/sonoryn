@@ -109,6 +109,8 @@ if [[ ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
 # Sonoryn configuration (shell syntax). Keep this file private.
 DISCORD_TOKEN="${DISCORD_TOKEN:-}"
 # SONORYN_DEV_GUILD_ID="123456789012345678"
+# SOUNDCLOUD_CLIENT_ID="your-app-client-id"
+# SOUNDCLOUD_CLIENT_SECRET="your-app-client-secret"
 RUST_LOG="sonoryn=info,talos=info"
 CONFIG
     )

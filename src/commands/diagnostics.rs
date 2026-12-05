@@ -14,7 +14,7 @@ pub(crate) async fn health(ctx: Context) -> Result<()> {
     let mut embed = ui::notice("System health", "Runtime dependency check");
     embed.fields = vec![
         ui::field("Gateway", "Online"),
-        ui::field("Resolver", "Native YouTube (upstream not probed)"),
+        ui::field("Resolver", "Native SoundCloud (upstream not probed)"),
         ui::field("Audio backend", "Native Rust (media not probed)"),
     ];
     ctx.reply_ephemeral_embed(embed).await?;

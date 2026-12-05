@@ -2,7 +2,7 @@
 
 **A self-hosted Discord music bot written in Rust, with native audio streaming and DAVE voice encryption.**
 
-Play music from YouTube URLs or search queries, manage per-server queues through slash commands and an interactive player, and recover playback after restarts. Sonoryn processes audio in-process, without requiring FFmpeg, Lavalink, or a separate media extractor executable.
+Play music from SoundCloud URLs or search queries, manage per-server queues through slash commands and an interactive player, and recover playback after restarts. Sonoryn processes audio in-process, without requiring FFmpeg, Lavalink, or a separate media extractor executable.
 
 [![CI](https://github.com/aliceblackrose/sonoryn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aliceblackrose/sonoryn/actions/workflows/ci.yml)
 ![Rust 1.98](https://img.shields.io/badge/Rust-1.98-orange)
@@ -18,7 +18,7 @@ Play music from YouTube URLs or search queries, manage per-server queues through
 
 - **Native Rust audio:** in-process decoding, resampling, volume control, and Opus encoding. No external audio transcoder or encoder.
 - **Discord DAVE voice encryption:** voice transport and DAVE encryption through [Talos](https://github.com/aliceblackrose/talos).
-- **YouTube playback:** single-video links, YouTube Music watch URLs, and free-text search with slash-command autocomplete, resolved in Rust by Sonoryn.
+- **SoundCloud playback:** public track and playlist links, and free-text search with slash-command autocomplete, resolved in Rust by Sonoryn.
 - **Interactive music player:** private button-driven dashboard with artwork, playback controls, queue pagination, history, repeat, and volume presets.
 - **Per-server playback:** independent guild queues, automatic voice join, shuffle, repeat, seeking, and track reordering.
 - **Persistent playback:** bundled SQLite stores queue and playback state and supports restart recovery.
@@ -153,7 +153,7 @@ Sonoryn uses slash commands exclusively. No prefix-command parser is required.
 | `/shuffle` | Shuffle queued tracks |
 | `/loop` | Show or change repeat mode: off, track, or queue |
 | `/history` | Show recent playback history |
-| `/playlist` | Bounded playlist command; expansion is currently unsupported by the resolver |
+| `/playlist` | Add up to 25 playable tracks from a public SoundCloud playlist |
 | `/join` / `/leave` | Connect to or disconnect from voice |
 | `/help` | Explore music commands |
 | `/health` | Report the runtime backend (does not probe upstream media) |
@@ -165,17 +165,19 @@ Queue positions are one-based and refer only to the queued entries under **Queue
 
 | Capability | Current support |
 | --- | --- |
-| YouTube watch, Shorts, and YouTube Music watch URLs | Supported for resolution |
+| Public SoundCloud tracks and short links | Supported |
 | Free-text track search | Supported |
-| YouTube playlist expansion | Not supported by the current extractor |
-| Non-YouTube sources | Not supported |
+| Public SoundCloud playlists | Up to 25 playable tracks |
+| Non-SoundCloud sources | Not supported |
 | Live URLs | Recognized; live playback needs broader validation |
 | Seeking and HLS playback | Limited by media format and source compatibility |
 | Production deployment and sharding | Not ready |
 
-The resolver uses YouTube’s public search and watch pages and can request an HLS-capable player response when the initial page has no usable audio URL. Playback requires a direct Opus or AAC URL or a compatible HLS manifest exposed by the page. Videos that only expose ciphered URLs or require sign-in are unsupported. Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
+The resolver uses the [SoundCloud API](https://developers.soundcloud.com/docs/api/guide) and plays full-track AAC HLS when SoundCloud grants access. Preview-only tracks and other delivery formats are unsupported. Existing YouTube entries can still be read from the playback database, but need to be replaced with SoundCloud links before playback. See [Native audio](docs/NATIVE_AUDIO.md) for decoder coverage.
 
 ## Configuration
+
+Register a SoundCloud API application and set `SOUNDCLOUD_CLIENT_ID` and `SOUNDCLOUD_CLIENT_SECRET` in the same private configuration as `DISCORD_TOKEN`. Set both variables before starting the bot. Playback requires outbound HTTPS access to `secure.soundcloud.com`, `api.soundcloud.com`, and SoundCloud’s `*.sndcdn.com` CDN.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -226,13 +228,13 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
 ```text
 /play <query>
     │
-    ├─ TrackResolver (YouTube metadata)
+    ├─ TrackResolver (SoundCloud metadata)
     │      └─ durable Track metadata / public locator
     │
     ├─ per-guild PlayerManager FIFO
     │
     └─ Voice worker
-           ├─ YouTube direct-media refresh
+           ├─ SoundCloud direct-media refresh
            ├─ bounded native decoder task
            ├─ 48 kHz stereo / 20 ms Opus
            ├─ VoiceFramePacer
@@ -240,7 +242,7 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
                   └─ DAVE → RTP → transport AEAD → Discord UDP
 ```
 
-A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. The asynchronous YouTube resolver limits concurrent HTTP requests and shares its client across playback and search.
+A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. The asynchronous SoundCloud resolver limits concurrent HTTP requests and shares its client across playback and search.
 
 ### Native audio and DAVE
 
