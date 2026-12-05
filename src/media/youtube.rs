@@ -149,8 +149,18 @@ impl YouTubeResolver {
         };
         let page = self.watch_page(&id).await?;
         let player: PlayerResponse = embedded_json(&page, b"ytInitialPlayerResponse")?;
-        player.details(&id)?;
-        let primary = self.probe_streams(player.streams, None).await;
+        let primary = match player.details(&id, "watch page") {
+            Ok(_) => self.probe_streams(player.streams, None).await,
+            Err(error)
+                if player
+                    .playability_status
+                    .as_ref()
+                    .is_some_and(PlayabilityStatus::allows_player_fallback) =>
+            {
+                Err(error)
+            }
+            Err(error) => return Err(error),
+        };
         let Err(primary_error) = primary else {
             return primary;
         };
@@ -158,7 +168,7 @@ impl YouTubeResolver {
         // media URLs. Ask YouTube for the alternate player response once.
         match self.web_player(&id, &page).await {
             Ok(player) => {
-                player.details(&id)?;
+                player.details(&id, "HLS player")?;
                 self.probe_streams(player.streams, Some(HLS_USER_AGENT))
                     .await
             }
@@ -351,6 +361,58 @@ struct PlayerResponse {
 #[derive(Deserialize)]
 struct PlayabilityStatus {
     status: String,
+    #[serde(default)]
+    reason: String,
+}
+
+impl PlayabilityStatus {
+    fn explanation(&self) -> &'static str {
+        let reason = self.reason.to_ascii_lowercase();
+        // Report stable diagnostics without logging arbitrary upstream text or URLs.
+        if reason.contains("not a bot") || reason.contains("automated") {
+            "YouTube requested bot verification"
+        } else if reason.contains("in your country") || reason.contains("in your region") {
+            "video is restricted in this region"
+        } else if reason.contains("your age") || reason.contains("age-restricted") {
+            "video is age-restricted"
+        } else if reason.contains("private video") {
+            "video is private"
+        } else if reason.contains("copyright") {
+            "video is restricted by the rights holder"
+        } else if reason.contains("members-only") || reason.contains("join this channel") {
+            "video is members-only"
+        } else if self.status == "LOGIN_REQUIRED" || reason.contains("sign in") {
+            "YouTube requires sign-in"
+        } else if self.status == "LIVE_STREAM_OFFLINE" {
+            "live stream is offline"
+        } else {
+            "YouTube supplied no recognized explanation"
+        }
+    }
+
+    fn allows_player_fallback(&self) -> bool {
+        matches!(self.status.as_str(), "ERROR" | "UNPLAYABLE")
+            && self.explanation() == "YouTube supplied no recognized explanation"
+    }
+
+    fn refusal(&self, stage: &'static str) -> ResolveError {
+        let status = if !self.status.is_empty()
+            && self.status.len() <= 32
+            && self
+                .status
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+        {
+            self.status.clone()
+        } else {
+            "UNKNOWN".to_owned()
+        };
+        ResolveError::YouTubePlaybackRefused {
+            stage,
+            status,
+            reason: self.explanation(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -364,15 +426,11 @@ struct VideoDetails {
 }
 
 impl PlayerResponse {
-    fn details(&self, id: &str) -> Result<&VideoDetails, ResolveError> {
-        if self
-            .playability_status
-            .as_ref()
-            .is_some_and(|status| status.status != "OK")
+    fn details(&self, id: &str, stage: &'static str) -> Result<&VideoDetails, ResolveError> {
+        if let Some(status) = &self.playability_status
+            && status.status != "OK"
         {
-            return Err(backend_failed(
-                "YouTube marked this video unavailable for public playback",
-            ));
+            return Err(status.refusal(stage));
         }
         let details = self
             .video_details
@@ -387,7 +445,7 @@ impl PlayerResponse {
     }
 
     fn metadata(&self, id: &str) -> Result<ResolvedTrack, ResolveError> {
-        let details = self.details(id)?;
+        let details = self.details(id, "watch page")?;
         if details.title.trim().is_empty() {
             return Err(ResolveError::MissingField { field: "title" });
         }
@@ -680,6 +738,35 @@ mod tests {
     use super::*;
 
     const VIDEO_ID: &str = "dQw4w9WgXcQ";
+
+    #[test]
+    fn reports_player_restrictions_without_echoing_untrusted_text() {
+        let player: PlayerResponse = serde_json::from_value(json!({
+            "playabilityStatus": {
+                "status":"LOGIN_REQUIRED",
+                "reason":"Sign in to confirm you’re not a bot (https://example.test/private)"
+            }
+        }))
+        .unwrap();
+        let status = player.playability_status.as_ref().unwrap();
+        assert!(!status.allows_player_fallback());
+        let Err(error) = player.details(VIDEO_ID, "HLS player") else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(
+            error.to_string(),
+            "YouTube HLS player refused playback (LOGIN_REQUIRED): YouTube requested bot verification"
+        );
+    }
+
+    #[test]
+    fn tries_a_different_player_for_an_unspecified_client_error() {
+        let status: PlayabilityStatus = serde_json::from_value(json!({
+            "status":"UNPLAYABLE", "reason":"This video is unavailable"
+        }))
+        .unwrap();
+        assert!(status.allows_player_fallback());
+    }
 
     #[test]
     fn reads_web_player_profile_from_page_configuration() {

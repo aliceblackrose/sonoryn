@@ -39,6 +39,13 @@ pub enum ResolveError {
     #[error("resolver returned an invalid media URL")]
     InvalidMediaUrl,
 
+    #[error("YouTube {stage} refused playback ({status}): {reason}")]
+    YouTubePlaybackRefused {
+        stage: &'static str,
+        status: String,
+        reason: &'static str,
+    },
+
     #[error("media server returned HTTP {0}")]
     MediaHttpStatus(u16),
 }

@@ -1336,6 +1336,7 @@ async fn run_decoder(
             let failure = if matches!(
                 error,
                 sonoryn::media::ResolveError::MediaHttpStatus(401 | 403 | 429)
+                    | sonoryn::media::ResolveError::YouTubePlaybackRefused { .. }
             ) {
                 PlaybackFailure::MediaRefused
             } else {
