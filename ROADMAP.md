@@ -12,12 +12,18 @@ Sonoryn is built in vertical slices, but protocol prerequisites are completed be
 - [x] Add formatting, clippy, test, and build CI.
 - [x] Add structured tracing without logging tokens, interaction tokens, source credentials, or raw media.
 
-### Gloamwire / command framework compatibility
+### Original Gloamwire integration (historical)
 
 - [x] Advance `gloam-macro-commands` from its Phase-5 Gloamwire pin to the Gloamwire revision used by Sonoryn.
 - [x] Verify `gloam-commands` tests and compile-fail fixtures against that revision.
 - [x] Pin Sonoryn to exact compatible revisions of both repositories.
 - [x] Add a dependency-tree CI check so two incompatible `gloamwire` versions cannot silently enter the build.
+
+### Current Discord integration
+
+- [x] Use Talos for Gateway and voice transport.
+- [x] Resolve YouTube metadata and supported streams in Sonoryn's native Rust resolver.
+- [ ] Validate Discord playback end to end using the new transport and resolver.
 
 ### DAVE prerequisite
 

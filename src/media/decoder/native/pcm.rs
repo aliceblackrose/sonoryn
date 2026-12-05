@@ -1,7 +1,6 @@
 //! PCM normalization, bounded resampling and raw 20 ms Opus encoding.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gloamwire::voice::VoiceOpusFrameDuration;
 use opus_pure::{Application, OpusEncoder};
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -12,7 +11,7 @@ use super::super::{DecodeError, DecodeOptions, EncodedOpusFrame, LiveVolume};
 
 const RATE: u32 = 48_000;
 const CHUNK: usize = 1024;
-const FRAME: usize = 960;
+const FRAME: usize = EncodedOpusFrame::SAMPLES_PER_CHANNEL as usize;
 pub(super) type Message = Result<Option<EncodedOpusFrame>, DecodeError>;
 
 pub(super) struct Pcm<'a> {
@@ -163,10 +162,7 @@ impl<'a> Pcm<'a> {
         }
         self.frame.clear();
         self.sender
-            .blocking_send(Ok(Some(EncodedOpusFrame::new(
-                packet,
-                VoiceOpusFrameDuration::TwentyMs,
-            ))))
+            .blocking_send(Ok(Some(EncodedOpusFrame::new(packet))))
             .map_err(|_| DecodeError::Native("cancelled"))
     }
 

@@ -28,7 +28,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash -n install.sh && bash -n update.sh
 
-      - name: Verify single Gloamwire dependency
+      - name: Verify migration dependencies
         if: ${{ !cancelled() }}
         run: |
           cargo metadata --format-version 1 > /tmp/sonoryn-metadata.json
@@ -37,14 +37,14 @@ jobs:
           from pathlib import Path
 
           metadata = json.loads(Path("/tmp/sonoryn-metadata.json").read_text())
-          packages = [package for package in metadata["packages"] if package["name"] == "gloamwire"]
-          identities = sorted({package["id"] for package in packages})
-          if len(identities) != 1:
-              raise SystemExit(
-                  "expected exactly one Gloamwire package identity, resolved: "
-                  + repr(identities)
-              )
-          print(f"Gloamwire dependency identity: {identities[0]}")
+          packages = metadata["packages"]
+          talos = {package["id"] for package in packages if package["name"] == "talos"}
+          legacy = {
+              package["name"] for package in packages
+              if package["name"] in {"gloamwire", "gloam-commands", "libdave-rs", "strawcore-core"}
+          }
+          if len(talos) != 1 or legacy:
+              raise SystemExit(f"Expected one Talos dependency. Found Talos {talos}, legacy {legacy}.")
           PY
 
       - name: Run tests

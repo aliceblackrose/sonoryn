@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use gloamwire::model::UserId;
 use serde::{Deserialize, Serialize};
+use talos::UserId;
 
 /// Stable identifier assigned by Sonoryn when a resolved track enters a player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -212,7 +212,7 @@ impl std::fmt::Debug for PlayableMedia {
 mod tests {
     use std::time::Duration;
 
-    use gloamwire::model::UserId;
+    use talos::UserId;
 
     use super::{
         RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest, TrackSource,
@@ -235,7 +235,7 @@ mod tests {
         let track = Track::from_resolved(
             TrackId::new(7),
             request,
-            RequestedBy::new(UserId::new(9)),
+            RequestedBy::new(UserId::new(9).unwrap()),
             resolved,
         );
 

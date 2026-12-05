@@ -1,8 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 
-use gloamwire::model::GuildId;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
+use talos::GuildId;
 
 use crate::media::{RequestedBy, ResolvedTrack, Track, TrackId, TrackRequest};
 
@@ -312,7 +312,7 @@ impl PlayerManager {
 mod tests {
     use std::time::Duration;
 
-    use gloamwire::model::{GuildId, UserId};
+    use talos::{GuildId, UserId};
 
     use super::{LoopMode, MAX_GUILD_TRACKS, MAX_TOTAL_TRACKS, PlayerManager};
     use crate::media::{
@@ -337,14 +337,14 @@ mod tests {
         Track::from_resolved(
             TrackId::new(id),
             TrackRequest::new(title).expect("request"),
-            RequestedBy::new(UserId::new(7)),
+            RequestedBy::new(UserId::new(7).unwrap()),
             resolved(id, title),
         )
     }
 
     #[test]
     fn queue_is_fifo_and_snapshots_are_detached() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
 
         assert_eq!(players.enqueue(guild_id, track(1, "first")), 1);
@@ -369,16 +369,16 @@ mod tests {
     #[test]
     fn resolved_tracks_receive_unique_process_local_ids() {
         let mut players = PlayerManager::new();
-        let requested_by = RequestedBy::new(UserId::new(7));
+        let requested_by = RequestedBy::new(UserId::new(7).unwrap());
 
         let (first, first_position) = players.enqueue_resolved(
-            GuildId::new(1),
+            GuildId::new(1).unwrap(),
             TrackRequest::new("first").expect("request"),
             requested_by,
             resolved(1, "first"),
         );
         let (second, second_position) = players.enqueue_resolved(
-            GuildId::new(2),
+            GuildId::new(2).unwrap(),
             TrackRequest::new("second").expect("request"),
             requested_by,
             resolved(2, "second"),
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn replaying_history_does_not_duplicate_a_queued_track_id() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         let previous = track(5, "song");
         players.enqueue(guild_id, previous.clone());
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn current_track_can_only_be_finished_by_matching_worker() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "first"));
         players.start_next(guild_id).expect("next track");
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn natural_completion_respects_loop_modes() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "first"));
         players.enqueue(guild_id, track(2, "second"));
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn manual_finish_bypasses_loop_policy() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "first"));
         players.start_next(guild_id).expect("current track");
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn remove_queued_does_not_touch_current_track() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "current"));
         players.enqueue(guild_id, track(2, "remove"));
@@ -480,7 +480,7 @@ mod tests {
 
     #[test]
     fn move_queued_reorders_without_losing_tracks() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "first"));
         players.enqueue(guild_id, track(2, "second"));
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn invalid_queue_move_is_non_destructive() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "first"));
         players.enqueue(guild_id, track(2, "second"));
@@ -513,7 +513,7 @@ mod tests {
 
     #[test]
     fn shuffle_queued_preserves_current_track_and_membership() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "current"));
         for id in 2..=7 {
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn shuffle_queued_handles_short_queues_without_mutation() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         assert_eq!(players.shuffle_queued(guild_id), 0);
 
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn capacity_counts_active_tracks_and_rejects_whole_batches() {
-        let guild = GuildId::new(42);
+        let guild = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         for id in 1..MAX_GUILD_TRACKS as u64 {
             players.enqueue(guild, track(id, "song"));
@@ -572,19 +572,19 @@ mod tests {
         for guild in 0..(MAX_TOTAL_TRACKS / MAX_GUILD_TRACKS) as u64 {
             for id in 0..MAX_GUILD_TRACKS as u64 {
                 players.enqueue(
-                    GuildId::new(guild + 1),
+                    GuildId::new(guild + 1).unwrap(),
                     track(guild * MAX_GUILD_TRACKS as u64 + id + 1, "song"),
                 );
             }
         }
-        assert!(!players.can_enqueue(GuildId::new(999), 1));
-        players.clear(GuildId::new(1));
-        assert!(players.can_enqueue(GuildId::new(999), MAX_GUILD_TRACKS));
+        assert!(!players.can_enqueue(GuildId::new(999).unwrap(), 1));
+        players.clear(GuildId::new(1).unwrap());
+        assert!(players.can_enqueue(GuildId::new(999).unwrap(), MAX_GUILD_TRACKS));
     }
 
     #[test]
     fn clear_returns_removed_state() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut players = PlayerManager::new();
         players.enqueue(guild_id, track(1, "first"));
 

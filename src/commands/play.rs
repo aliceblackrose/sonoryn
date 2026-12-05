@@ -1,13 +1,12 @@
 use std::{collections::HashSet, time::Duration};
 
-use gloam_commands::prelude::*;
-use gloamwire::model::{
-    ApplicationCommandInteractionValue, ChannelId, Embed, GuildId, Interaction, UserId,
-};
+use super::interaction::{Context, Result};
+use super::interaction::{Embed, Interaction};
 use sonoryn::{
     media::{RequestedBy, ResolvedTrack, TrackRequest},
     player::QUEUE_CAPACITY_MESSAGE,
 };
+use talos::{ChannelId, GuildId, UserId, commands::CommandChoice};
 use tokio::sync::oneshot;
 
 use super::{panel, ui};
@@ -22,30 +21,19 @@ const AUTOCOMPLETE_TIMEOUT: Duration = Duration::from_millis(2_200);
 const AUTOCOMPLETE_CHOICE_NAME_LIMIT: usize = 100;
 const ERROR_MESSAGE_LIMIT: usize = 240;
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![play]
-}
-
-#[autocomplete]
-pub(crate) async fn play_query_autocomplete(
-    ctx: AutocompleteContext<AppState>,
-) -> Result<Vec<AutocompleteChoice>> {
-    let Some(ApplicationCommandInteractionValue::String(input)) = ctx.focused_value() else {
-        return Ok(Vec::new());
-    };
+pub(super) async fn play_query_autocomplete(data: &AppState, input: &str) -> Vec<CommandChoice> {
     let input = input.trim();
     if input.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     // URLs can still be submitted directly. Do not invent a search result.
     if is_http_url(input) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     let request = autocomplete_request(input);
-    let tracks = match ctx
-        .data()
+    let tracks = match data
         .resolver
         .suggest(&request, AUTOCOMPLETE_LIMIT, AUTOCOMPLETE_TIMEOUT)
         .await
@@ -57,18 +45,10 @@ pub(crate) async fn play_query_autocomplete(
         }
     };
 
-    Ok(autocomplete_choices(tracks))
+    autocomplete_choices(tracks)
 }
 
-#[command(description = "Play a song or add it to the queue", guild_only)]
-pub(crate) async fn play(
-    ctx: Context<AppState>,
-    #[description = "Song URL or search query"]
-    #[autocomplete = play_query_autocomplete]
-    #[min_length = 1]
-    #[max_length = 200]
-    query: String,
-) -> Result<()> {
+pub(crate) async fn play(ctx: Context, query: String) -> Result<()> {
     ctx.defer_ephemeral().await?;
     let embed = enqueue_card(ctx.data(), ctx.interaction(), query).await;
     panel::reply_card(&ctx, embed, panel::launch_buttons()).await
@@ -84,7 +64,7 @@ pub(super) async fn enqueue_card(
     let Some(guild_id) = interaction.guild_id else {
         return notice("This action can only be used in a server.".to_owned());
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         return notice("I could not determine the invoking user.".to_owned());
     };
     if current_voice_channel(state, guild_id, user_id)
@@ -170,23 +150,20 @@ fn autocomplete_request(input: &str) -> TrackRequest {
     TrackRequest::new(input).expect("autocomplete input was checked as non-empty")
 }
 
-fn autocomplete_choices(tracks: Vec<ResolvedTrack>) -> Vec<AutocompleteChoice> {
+fn autocomplete_choices(tracks: Vec<ResolvedTrack>) -> Vec<CommandChoice> {
     let mut seen = HashSet::new();
     tracks
         .into_iter()
-        .filter_map(autocomplete_choice)
-        .filter(|choice| {
-            if let gloam_commands::AutocompleteChoiceValue::String(value) = &choice.value {
-                seen.insert(value.clone())
-            } else {
-                false
-            }
+        .filter_map(|track| {
+            let url = track.metadata.webpage_url.clone();
+            let choice = autocomplete_choice(track)?;
+            seen.insert(url).then_some(choice)
         })
         .take(AUTOCOMPLETE_LIMIT)
         .collect()
 }
 
-fn autocomplete_choice(track: ResolvedTrack) -> Option<AutocompleteChoice> {
+fn autocomplete_choice(track: ResolvedTrack) -> Option<CommandChoice> {
     if track.metadata.title.trim().is_empty()
         || !is_http_url(&track.metadata.webpage_url)
         || track.metadata.webpage_url.chars().count() > 100
@@ -201,10 +178,7 @@ fn autocomplete_choice(track: ResolvedTrack) -> Option<AutocompleteChoice> {
         _ => track.metadata.title.clone(),
     };
     let label = truncate_chars(&label, AUTOCOMPLETE_CHOICE_NAME_LIMIT);
-    Some(AutocompleteChoice::string(
-        label,
-        track.metadata.webpage_url,
-    ))
+    CommandChoice::text(label, track.metadata.webpage_url).ok()
 }
 
 async fn current_voice_channel(
@@ -213,9 +187,7 @@ async fn current_voice_channel(
     user_id: UserId,
 ) -> Option<ChannelId> {
     let cache = data.cache.read().await;
-    cache
-        .voice_state(guild_id, user_id)
-        .and_then(|state| state.channel_id)
+    cache.channel(guild_id, user_id)
 }
 
 async fn ensure_voice(
@@ -270,15 +242,6 @@ async fn playback_control(
             "The voice worker ended before returning a playback result.".to_owned(),
         )
     })
-}
-
-fn invoking_user_id(interaction: &Interaction) -> Option<UserId> {
-    interaction
-        .member
-        .as_ref()
-        .and_then(|member| member.user.as_ref())
-        .map(|user| user.id)
-        .or_else(|| interaction.user.as_ref().map(|user| user.id))
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -359,12 +322,8 @@ mod tests {
         assert!(autocomplete_choice(invalid).is_none());
 
         let choice = autocomplete_choice(track).expect("choice");
-        assert_eq!(choice.name, "A song — An artist");
-        assert_eq!(
-            choice.value,
-            gloam_commands::AutocompleteChoiceValue::String(
-                "https://example.test/watch/1".to_owned()
-            )
-        );
+        let choice = serde_json::to_value(choice).expect("serialized choice");
+        assert_eq!(choice["name"], "A song — An artist");
+        assert_eq!(choice["value"], "https://example.test/watch/1");
     }
 }

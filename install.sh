@@ -37,20 +37,17 @@ if (( ! SKIP_DEPS )); then
     log 'Installing system dependencies...'
     if has apt-get; then
         sudo apt-get update
-        sudo apt-get install -y git curl ca-certificates build-essential \
-            pkg-config cmake libssl-dev
+        sudo apt-get install -y git curl ca-certificates build-essential
     elif has dnf; then
-        sudo dnf install -y git curl ca-certificates gcc gcc-c++ make \
-            pkgconf-pkg-config cmake openssl-devel
+        sudo dnf install -y git curl ca-certificates gcc make
     elif has pacman; then
-        sudo pacman -S --needed base-devel git curl ca-certificates \
-            pkgconf cmake openssl
+        sudo pacman -S --needed base-devel git curl ca-certificates
     else
-        die 'Unsupported package manager. Install git, curl, a C/C++ toolchain, pkg-config, cmake and OpenSSL headers; then rerun with --skip-deps.'
+        die 'Unsupported package manager. Install git, curl, and a C build toolchain; then rerun with --skip-deps.'
     fi
 fi
 
-for tool in git curl cc c++ pkg-config cmake install; do
+for tool in git curl cc install; do
     has "$tool" || die "Missing dependency: $tool"
 done
 
@@ -112,7 +109,7 @@ if [[ ! -e "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]]; then
 # Sonoryn configuration (shell syntax). Keep this file private.
 DISCORD_TOKEN="${DISCORD_TOKEN:-}"
 # SONORYN_DEV_GUILD_ID="123456789012345678"
-RUST_LOG="sonoryn=info,gloamwire=info,gloam_commands=info"
+RUST_LOG="sonoryn=info,talos=info"
 CONFIG
     )
     log "Created configuration: $CONFIG_FILE"

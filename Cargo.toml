@@ -3,7 +3,7 @@ name = "sonoryn"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
-description = "A protocol-first Discord music bot built on Gloamwire"
+description = "A protocol-first Discord music bot built on Talos"
 repository = "https://github.com/aliceblackrose/sonoryn"
 
 [features]
@@ -11,14 +11,11 @@ repository = "https://github.com/aliceblackrose/sonoryn"
 native-audio = []
 
 [dependencies]
-gloam-commands = { git = "https://github.com/aliceblackrose/gloam-macro-commands", rev = "6298b08793768f65da6cdcd88fb9e7bf0a7cb77d", features = ["tracing"] }
-gloamwire = { git = "https://github.com/aliceblackrose/gloamwire", rev = "86633878229c4cbfaedfe2c5c524186f7bd683f9", features = ["cache", "tracing", "voice"] }
-libdave-rs = { git = "https://github.com/mineygg/libdave-rs", rev = "100c9bca503ee3a5f29ea54db0af76589a42c9ca", default-features = false }
+talos = { git = "https://github.com/aliceblackrose/talos", rev = "4b1b1e757cad77f2ac801f94dfbb84e4a0e77c5c", features = ["voice", "interactions"] }
 rand = "0.9"
-strawcore-core = { git = "https://git.sulkta.com/Sulkta-OSS/strawcore", rev = "b231c84d9aaf5144dc1fc3d2b7fb2b4ce87b90a2" }
-# Share Strawcore's reqwest version for URL parsing and media HTTP clients.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "json", "rustls-tls-webpki-roots"] }
+rind-rustls = "0.23.5"
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

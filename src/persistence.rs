@@ -8,13 +8,13 @@ use std::{
     time::Duration,
 };
 
-use gloamwire::model::{ChannelId, GuildId};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sonoryn::{
     media::{Track, TrackId},
     player::{LoopMode, PlayerSnapshot},
 };
+use talos::{ChannelId, GuildId};
 use tokio::sync::RwLock;
 
 use crate::state::AppState;
@@ -257,14 +257,14 @@ fn write(connection: &mut Connection, saved: &[GuildState]) -> DbResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gloamwire::model::UserId;
     use sonoryn::media::{RequestedBy, ResolvedTrack, TrackMetadata, TrackRequest, TrackSource};
+    use talos::UserId;
 
     fn track(id: u64) -> Track {
         Track::from_resolved(
             TrackId::new(id),
             TrackRequest::new("song").expect("request"),
-            RequestedBy::new(UserId::new(7)),
+            RequestedBy::new(UserId::new(7).unwrap()),
             ResolvedTrack {
                 source: TrackSource::YouTube,
                 metadata: TrackMetadata {
@@ -283,7 +283,7 @@ mod tests {
     fn sqlite_round_trip_preserves_playback_state() {
         let mut connection = Connection::open_in_memory().expect("sqlite");
         initialize(&connection).expect("schema");
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let saved = GuildState {
             guild_id,
             player: PlayerSnapshot {
@@ -293,7 +293,7 @@ mod tests {
             loop_mode: LoopMode::Queue,
             history: vec![track(4)],
             voice: Some(VoiceCheckpoint {
-                channel_id: ChannelId::new(8),
+                channel_id: ChannelId::new(8).unwrap(),
                 track_id: Some(TrackId::new(1)),
                 position_millis: 45_000,
                 paused: true,

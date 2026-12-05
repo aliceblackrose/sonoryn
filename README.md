@@ -17,8 +17,8 @@ Play music from YouTube URLs or search queries, manage per-server queues through
 ## Features
 
 - **Native Rust audio:** in-process decoding, resampling, volume control, and Opus encoding. No external audio transcoder or encoder.
-- **Discord DAVE voice encryption:** voice transport through [Gloamwire](https://github.com/aliceblackrose/gloamwire) with a native libdave adapter.
-- **YouTube playback:** single-video links, YouTube Music watch URLs, and free-text search with slash-command autocomplete, powered by Strawcore.
+- **Discord DAVE voice encryption:** voice transport and DAVE encryption through [Talos](https://github.com/aliceblackrose/talos).
+- **YouTube playback:** single-video links, YouTube Music watch URLs, and free-text search with slash-command autocomplete, resolved in Rust by Sonoryn.
 - **Interactive music player:** private button-driven dashboard with artwork, playback controls, queue pagination, history, repeat, and volume presets.
 - **Per-server playback:** independent guild queues, automatic voice join, shuffle, repeat, seeking, and track reordering.
 - **Persistent playback:** bundled SQLite stores queue and playback state and supports restart recovery.
@@ -31,7 +31,7 @@ Play music from YouTube URLs or search queries, manage per-server queues through
 
 - A Discord application and bot created in the [Discord Developer Portal](https://discord.com/developers/applications).
 - Install the bot in your test server with the `bot` and `applications.commands` scopes and appropriate channel permissions, including Connect and Speak in the target voice channel.
-- Rust 1.98 (selected by `rust-toolchain.toml`), Git, a C/C++ toolchain, CMake, pkg-config, and OpenSSL 3 development headers.
+- Rust 1.98 (selected by `rust-toolchain.toml`), Git, curl, and a C build toolchain.
 - Network access to Discord, supported media sources, and the pinned Git dependencies.
 
 Keep your Discord bot token private. Never commit it to the repository or include it in a bug report.
@@ -85,7 +85,7 @@ Edit `.env` with your own configuration, using the example below:
 ```bash
 DISCORD_TOKEN="your-bot-token"
 SONORYN_DEV_GUILD_ID="your-test-server-id"
-RUST_LOG="sonoryn=info,gloamwire=info,gloam_commands=info"
+RUST_LOG="sonoryn=info,talos=info"
 ```
 
 Sonoryn reads environment variables, not dotenv files directly. In Bash, load your trusted local configuration before running Cargo:
@@ -173,7 +173,7 @@ Queue positions are one-based and refer only to the queued entries under **Queue
 | Seeking and HLS playback | Limited by media format and source compatibility |
 | Production deployment and sharding | Not ready |
 
-Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
+The resolver uses YouTube’s public search and watch pages. Playback requires a direct Opus or AAC URL or a compatible HLS manifest exposed by the page. Videos that only expose ciphered URLs or require sign-in are unsupported. Direct sources require validated HTTP range responses. Segmented playback supports a limited subset of unencrypted fragmented MP4 HLS. See [Native audio migration](docs/NATIVE_AUDIO.md) for format coverage and known limitations.
 
 ## Configuration
 
@@ -181,7 +181,7 @@ Direct sources require validated HTTP range responses. Segmented playback suppor
 | --- | --- |
 | `DISCORD_TOKEN` | Required Discord bot token |
 | `SONORYN_DEV_GUILD_ID` | Optional development guild for fast guild-scoped slash-command registration; omit for global registration |
-| `RUST_LOG` | Logging filter; example: `sonoryn=info,gloamwire=info,gloam_commands=info` |
+| `RUST_LOG` | Logging filter; example: `sonoryn=info,talos=info` |
 | `SONORYN_DATABASE_PATH` | Override the default SQLite database location |
 | `SONORYN_RESOLVER_IPV4_ONLY` | Set to `1` to restrict resolver and native media HTTP connections to IPv4 |
 
@@ -217,11 +217,8 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
 
 | Component | Responsibility |
 | --- | --- |
-| [Gloamwire](https://github.com/aliceblackrose/gloamwire) | Discord Gateway, REST, voice framing and transport |
-| [gloam-macro-commands](https://github.com/aliceblackrose/gloam-macro-commands) | Slash-command declaration and dispatch |
-| [Strawcore](https://git.sulkta.com/Sulkta-OSS/strawcore) | Native track metadata and media URL resolution |
+| [Talos](https://github.com/aliceblackrose/talos) | Discord Gateway discovery, voice transport, and DAVE media encryption |
 | Symphonia, Rubato, opus-pure, m3u8-rs | In-process decoding, resampling, encoding, and HLS parsing |
-| [libdave-rs](https://github.com/mineygg/libdave-rs) / libdave | MLS and DAVE media cryptography |
 | Sonoryn | Playback, queue policy, source coordination, persistence, and user experience |
 
 ### Playback pipeline
@@ -229,27 +226,27 @@ Sonoryn is intentionally **protocol-first**. It does not introduce a second Disc
 ```text
 /play <query>
     │
-    ├─ TrackResolver (Strawcore metadata)
+    ├─ TrackResolver (YouTube metadata)
     │      └─ durable Track metadata / public locator
     │
     ├─ per-guild PlayerManager FIFO
     │
     └─ Voice worker
-           ├─ Strawcore direct-media refresh
+           ├─ YouTube direct-media refresh
            ├─ bounded native decoder task
            ├─ 48 kHz stereo / 20 ms Opus
            ├─ VoiceFramePacer
-           └─ Gloamwire DaveVoiceSession
+           └─ Talos VoiceSession
                   └─ DAVE → RTP → transport AEAD → Discord UDP
 ```
 
-A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. Strawcore's synchronous extraction API runs in a bounded blocking worker pool.
+A two-frame bounded channel backpressures the decoder while the voice worker continues polling Voice Gateway heartbeats and DAVE events. Direct media URLs are resolved immediately before decoding; queue state stores public locators and metadata rather than short-lived signed CDN URLs. The asynchronous YouTube resolver limits concurrent HTTP requests and shares its client across playback and search.
 
 ### Native audio and DAVE
 
 All builds use the same native Rust audio implementation. The empty `native-audio` Cargo feature remains for compatibility with older build commands. Volume is applied in-process before Opus encoding without restarting playback.
 
-Sonoryn uses Gloamwire's backend-neutral DAVE interface with a pinned `libdave-rs` adapter to native libdave. Voice joins require DAVE protocol version 1 or higher and wait for an encryption ratchet before playback begins. Sonoryn does not implement bespoke cryptography, and the previous bundled Davey backend is no longer used.
+Talos negotiates DAVE and protects outgoing Opus packets. Sonoryn waits for Talos to report that media encryption is ready before starting playback.
 
 The native backend migration remains experimental pending dependency review, CI, and real-world Discord voice interoperability testing.
 
@@ -257,11 +254,10 @@ The native backend migration remains experimental pending dependency review, CI,
 
 - Rust 1.98, Edition 2024.
 - Own the Gateway loop rather than using `Framework::run()`, because music requires `GUILD_VOICE_STATES` and outbound voice-state updates.
-- One Gloamwire package identity across the dependency graph. Keep the Gloamwire source and revision aligned with `gloam-commands` when updating dependencies.
 - Per-guild playback actors/tasks with explicit commands rather than scattered shared mutable playback state.
 - Separate source resolution, decoding, DAVE media protection, RTP transport, and queue policy.
 - Never persist ephemeral signed media URLs.
-- Pin Git dependencies, including Strawcore (currently revision `b231c84d9a`). The interactive UI uses the message-button API introduced in [Gloamwire PR #47](https://github.com/aliceblackrose/gloamwire/pull/47); update stale local dependency locks as necessary.
+- Talos is pinned to a Git revision. Update stale local dependency locks when moving to the Talos-backed version.
 
 ## Development
 
@@ -273,7 +269,7 @@ cargo doc --no-deps
 bash -n install.sh && bash -n update.sh
 ```
 
-The [CI workflow](.github/workflows/ci.yml) also checks that the dependency graph resolves exactly one Gloamwire package identity.
+The [CI workflow](.github/workflows/ci.yml) also checks that the dependency graph resolves a single Talos package alongside the Sonoryn dependencies.
 
 Further documentation:
 
@@ -291,5 +287,3 @@ See the [full roadmap](ROADMAP.md) for phased milestones. Report reproducible pr
 ## License
 
 License selection is pending. Public source availability does not constitute an open-source license for Sonoryn.
-
-Strawcore 0.1 is GPL-3.0-or-later; review the resulting combined-work distribution obligations before distributing a Sonoryn binary. The native audio and DAVE migrations do not select a license for Sonoryn.

@@ -1,8 +1,8 @@
 # Native audio pipeline
 
-Sonoryn uses one in-process Rust audio implementation. Gloamwire owns Discord
-voice transport; the DAVE adapter and bundled SQLite remain native non-audio
-dependencies.
+Sonoryn uses one in-process Rust audio implementation. Talos owns Discord
+voice transport, Opus packet timing, and DAVE encryption. The bot uses bundled
+SQLite for durable playback state.
 
 ## Direct playback
 

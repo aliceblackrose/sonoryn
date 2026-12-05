@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
-use gloamwire::model::GuildId;
 use sonoryn::media::Track;
+use talos::GuildId;
 
 pub(crate) const HISTORY_LIMIT: usize = 20;
 
@@ -48,10 +48,10 @@ impl HistoryManager {
 mod tests {
     use std::time::Duration;
 
-    use gloamwire::model::{GuildId, UserId};
     use sonoryn::media::{
         RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest, TrackSource,
     };
+    use talos::{GuildId, UserId};
 
     use super::{HISTORY_LIMIT, HistoryManager};
 
@@ -59,7 +59,7 @@ mod tests {
         Track::from_resolved(
             TrackId::new(id),
             TrackRequest::new(format!("track {id}")).expect("request"),
-            RequestedBy::new(UserId::new(7)),
+            RequestedBy::new(UserId::new(7).unwrap()),
             ResolvedTrack {
                 source: TrackSource::YouTube,
                 metadata: TrackMetadata {
@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn history_is_bounded_and_keeps_newest_tracks() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut history = HistoryManager::new();
         for id in 1..=(HISTORY_LIMIT as u64 + 3) {
             history.push(guild_id, track(id));
@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn pop_latest_is_lifo() {
-        let guild_id = GuildId::new(42);
+        let guild_id = GuildId::new(42).unwrap();
         let mut history = HistoryManager::new();
         history.push(guild_id, track(1));
         history.push(guild_id, track(2));

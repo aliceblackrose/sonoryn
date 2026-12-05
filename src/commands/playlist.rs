@@ -1,9 +1,9 @@
-use gloam_commands::prelude::*;
-use gloamwire::model::{ChannelId, GuildId, UserId};
+use super::interaction::{Context, Result};
 use sonoryn::{
     media::{MAX_PLAYLIST_ITEMS, RequestedBy, TrackRequest},
     player::QUEUE_CAPACITY_MESSAGE,
 };
+use talos::{ChannelId, GuildId, UserId};
 use tokio::sync::oneshot;
 
 use super::ui::ReplyUi;
@@ -15,29 +15,14 @@ use crate::{
 
 const DEFAULT_PLAYLIST_ITEMS: usize = 10;
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![playlist]
-}
-
-#[command(description = "Add a bounded playlist to the music queue", guild_only)]
-pub(crate) async fn playlist(
-    ctx: Context<AppState>,
-    #[description = "Playlist URL"]
-    #[min_length = 1]
-    #[max_length = 500]
-    url: String,
-    #[description = "Maximum tracks to add"]
-    #[min = 1]
-    #[max = 25]
-    limit: Option<i64>,
-) -> Result<()> {
+pub(crate) async fn playlist(ctx: Context, url: String, limit: Option<i64>) -> Result<()> {
     let interaction = ctx.interaction();
     let Some(guild_id) = interaction.guild_id else {
         ctx.reply_status("This command can only be used in a server.")
             .await?;
         return Ok(());
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(());
@@ -181,9 +166,7 @@ async fn current_voice_channel(
     user_id: UserId,
 ) -> Option<ChannelId> {
     let cache = data.cache.read().await;
-    cache
-        .voice_state(guild_id, user_id)
-        .and_then(|state| state.channel_id)
+    cache.channel(guild_id, user_id)
 }
 
 async fn ensure_voice(
@@ -236,15 +219,6 @@ async fn playback_control(
             "The voice worker ended before returning a playback result.".to_owned(),
         )
     })
-}
-
-fn invoking_user_id(interaction: &gloamwire::model::Interaction) -> Option<UserId> {
-    interaction
-        .member
-        .as_ref()
-        .and_then(|member| member.user.as_ref())
-        .map(|user| user.id)
-        .or_else(|| interaction.user.as_ref().map(|user| user.id))
 }
 
 #[cfg(test)]

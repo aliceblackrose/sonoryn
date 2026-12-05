@@ -1,27 +1,18 @@
-use gloam_commands::prelude::*;
-use gloamwire::model::UserId;
+use super::interaction::{Context, Result};
 use tokio::sync::oneshot;
 
 use super::ui::ReplyUi;
 
-use crate::{
-    gateway_control::{GatewayControl, VoiceJoinResult, VoiceLeaveResult},
-    state::AppState,
-};
+use crate::gateway_control::{GatewayControl, VoiceJoinResult, VoiceLeaveResult};
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![join, leave]
-}
-
-#[command(description = "Join your current voice channel", guild_only)]
-pub(crate) async fn join(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn join(ctx: Context) -> Result<()> {
     let interaction = ctx.interaction();
     let Some(guild_id) = interaction.guild_id else {
         ctx.reply_status("This command can only be used in a server.")
             .await?;
         return Ok(());
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(());
@@ -29,9 +20,7 @@ pub(crate) async fn join(ctx: Context<AppState>) -> Result<()> {
 
     let channel_id = {
         let cache = ctx.data().cache.read().await;
-        cache
-            .voice_state(guild_id, user_id)
-            .and_then(|state| state.channel_id)
+        cache.channel(guild_id, user_id)
     };
     let Some(channel_id) = channel_id else {
         ctx.reply_status("Join a voice channel first, then run `/join`.")
@@ -81,24 +70,21 @@ pub(crate) async fn join(ctx: Context<AppState>) -> Result<()> {
     Ok(())
 }
 
-#[command(description = "Disconnect Sonoryn from voice", guild_only)]
-pub(crate) async fn leave(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn leave(ctx: Context) -> Result<()> {
     let Some(guild_id) = ctx.interaction().guild_id else {
         ctx.reply_status("This command can only be used in a server.")
             .await?;
         return Ok(());
     };
 
-    let Some(user_id) = invoking_user_id(ctx.interaction()) else {
+    let Some(user_id) = ctx.interaction().user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(());
     };
     let channel_id = {
         let cache = ctx.data().cache.read().await;
-        cache
-            .voice_state(guild_id, user_id)
-            .and_then(|state| state.channel_id)
+        cache.channel(guild_id, user_id)
     };
     let Some(channel_id) = channel_id else {
         ctx.reply_status("Join my voice channel before disconnecting me.")
@@ -137,13 +123,4 @@ pub(crate) async fn leave(ctx: Context<AppState>) -> Result<()> {
     };
     ctx.reply_status(message).await?;
     Ok(())
-}
-
-fn invoking_user_id(interaction: &gloamwire::model::Interaction) -> Option<UserId> {
-    interaction
-        .member
-        .as_ref()
-        .and_then(|member| member.user.as_ref())
-        .map(|user| user.id)
-        .or_else(|| interaction.user.as_ref().map(|user| user.id))
 }

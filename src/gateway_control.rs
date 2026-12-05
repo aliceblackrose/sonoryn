@@ -1,5 +1,46 @@
-use gloamwire::model::{ChannelId, GuildId};
-use tokio::sync::oneshot;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use talos::{
+    ChannelId, GuildId, UserId,
+    gateway::voice::{VoiceControl, VoiceError, VoiceJoin, VoiceResult},
+};
+use tokio::sync::{oneshot, watch};
+
+pub(crate) struct VoiceGateway {
+    pub(crate) control: watch::Receiver<Option<VoiceControl>>,
+    pub(crate) sequence: Arc<AtomicU64>,
+}
+
+impl VoiceGateway {
+    pub(crate) fn join(
+        &self,
+        guild: GuildId,
+        channel: ChannelId,
+        bot: UserId,
+    ) -> VoiceResult<VoiceJoin> {
+        let control = self.control.borrow();
+        let control = control.as_ref().ok_or(VoiceError::QueueClosed)?;
+        let join = VoiceJoin::new(
+            guild,
+            channel,
+            bot,
+            Some(self.sequence.load(Ordering::Acquire)),
+        );
+        control.join(guild, channel, false, true)?;
+        Ok(join)
+    }
+
+    pub(crate) fn leave(&self, guild: GuildId) -> VoiceResult<()> {
+        let control = self.control.borrow();
+        control
+            .as_ref()
+            .ok_or(VoiceError::QueueClosed)?
+            .leave(guild)
+    }
+}
 
 pub(crate) enum GatewayControl {
     JoinVoice {

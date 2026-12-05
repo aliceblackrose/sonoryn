@@ -21,7 +21,7 @@ use reqwest::{
 use symphonia::core::io::MediaSource;
 
 use super::super::{DecodeError, DecodeOptions};
-use crate::media::{PlayableMedia, strawcore::valid_media_url};
+use crate::media::{PlayableMedia, youtube::valid_media_url};
 
 const MAX_MANIFEST: usize = 512 * 1024;
 const MAX_SEGMENT: usize = 8 * 1024 * 1024;

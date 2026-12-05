@@ -1,17 +1,13 @@
-//! Interactive, ephemeral music dashboard using Gloamwire message buttons.
+//! Interactive, ephemeral music dashboard using Discord message buttons.
 
-use std::error::Error;
-
-use gloam_commands::prelude::*;
-use gloamwire::{
-    RestClient,
-    http::{CreateInteractionResponseQuery, EditInteractionMessageQuery, EditWebhookMessage},
-    model::{
-        Component, Embed, GuildId, Interaction, InteractionCallbackData, InteractionCallbackType,
-        InteractionMessageData, InteractionResponse, InteractionType, InteractiveButtonStyle,
-        MessageFlags, Modal,
-    },
+use serde::Serialize;
+use serde_json::{Value, json};
+use talos::{
+    GuildId,
+    interactions::{Button, ButtonStyle, CustomId, Modal, ModalField, TextInputStyle},
 };
+
+use super::interaction::{Context, DiscordHttp, Embed, Interaction, Result};
 use sonoryn::player::{LoopMode, PlayerSnapshot};
 
 use super::{play, playback, queue, ui};
@@ -20,7 +16,6 @@ use crate::{
     state::AppState,
 };
 
-type PanelResult<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const PREFIX: &str = "sonoryn:panel:v1:";
 const ADD_MODAL: &str = "sonoryn:panel:v1:submit";
 const INPUT_ID: &str = "track-query";
@@ -45,16 +40,11 @@ enum Action {
     Restart,
 }
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![player]
-}
-
-#[command(description = "Open Sonoryn's interactive music player", guild_only)]
-pub(crate) async fn player(ctx: Context<AppState>) -> Result<()> {
+pub(super) async fn player(ctx: Context) -> Result<()> {
     reply_view(&ctx, View::Player).await
 }
 
-pub(super) async fn reply_view(ctx: &Context<AppState>, view: View) -> Result<()> {
+pub(super) async fn reply_view(ctx: &Context, view: View) -> Result<()> {
     let Some(guild_id) = ctx.interaction().guild_id else {
         return ctx
             .reply_ephemeral_embed(ui::notice("Sonoryn", "Open the player in a server."))
@@ -65,45 +55,42 @@ pub(super) async fn reply_view(ctx: &Context<AppState>, view: View) -> Result<()
 }
 
 pub(super) async fn reply_card(
-    ctx: &Context<AppState>,
+    ctx: &Context,
     embed: Embed,
-    components: Vec<Component>,
+    components: Vec<ActionRow>,
 ) -> Result<()> {
-    // Keep the framework's response state synchronized. Its current reply
-    // helpers do not accept components, so attach them after the reply.
-    ctx.reply_ephemeral_embed(embed).await?;
-    let interaction = ctx.interaction();
-    ctx.rest()
-        .edit_original_interaction_response(
-            interaction.application_id,
-            interaction.token.expose(),
-            &EditWebhookMessage {
-                components: Some(Some(components)),
-                ..Default::default()
-            },
-            &EditInteractionMessageQuery::default(),
-        )
-        .await?;
-    Ok(())
+    ctx.reply_card(embed, components, true).await
 }
 
-pub(super) fn launch_buttons() -> Vec<Component> {
-    vec![Component::action_row([
-        button(
-            "player",
-            "Open player",
-            InteractiveButtonStyle::Primary,
-            false,
-        ),
-        button("add", "Add track", InteractiveButtonStyle::Success, false),
-        button("queue:0", "Queue", InteractiveButtonStyle::Secondary, false),
+pub(super) fn launch_buttons() -> Vec<ActionRow> {
+    vec![ActionRow::new([
+        button("player", "Open player", ButtonStyle::Primary, false),
+        button("add", "Add track", ButtonStyle::Success, false),
+        button("queue:0", "Queue", ButtonStyle::Secondary, false),
     ])]
 }
 
-fn button(action: &str, label: &str, style: InteractiveButtonStyle, disabled: bool) -> Component {
-    Component::button(style, format!("{PREFIX}{action}"))
-        .with_label(label)
-        .with_disabled(disabled)
+#[derive(Serialize)]
+pub(super) struct ActionRow {
+    #[serde(rename = "type")]
+    kind: u8,
+    components: Vec<Value>,
+}
+
+impl ActionRow {
+    fn new(components: impl Into<Vec<Value>>) -> Self {
+        Self {
+            kind: 1,
+            components: components.into(),
+        }
+    }
+}
+
+fn button(action: &str, label: &str, style: ButtonStyle, disabled: bool) -> Value {
+    let id = CustomId::new(format!("{PREFIX}{action}")).expect("valid player control ID");
+    let button = Button::new(id, label, style).expect("valid player button");
+    serde_json::to_value(if disabled { button.disabled() } else { button })
+        .expect("serializable player button")
 }
 
 fn parse_action(id: &str) -> Option<Action> {
@@ -168,8 +155,8 @@ fn controls(
     view: View,
     has_history: bool,
     source: Option<&str>,
-) -> Vec<Component> {
-    use InteractiveButtonStyle::{Primary, Secondary, Success};
+) -> Vec<ActionRow> {
+    use ButtonStyle::{Primary, Secondary, Success};
 
     let idle = snapshot.now_playing.is_none();
     let navigation = vec![
@@ -215,14 +202,14 @@ fn controls(
         ),
         button("add", "Add track", Success, false),
     ];
-    let mut rows = vec![Component::action_row(navigation)];
-    rows.push(Component::action_row([
+    let mut rows = vec![ActionRow::new(navigation)];
+    rows.push(ActionRow::new([
         button("previous", "Previous", Secondary, !has_history),
         button("pause", "Pause", Secondary, idle),
         button("resume", "Resume", Success, idle),
         button("skip", "Skip", Primary, idle),
     ]));
-    rows.push(Component::action_row([
+    rows.push(ActionRow::new([
         button("shuffle", "Shuffle", Secondary, snapshot.queue.len() < 2),
         button(
             "repeat",
@@ -241,7 +228,7 @@ fn controls(
             let last = page_count(snapshot) - 1;
             // Disabled boundary buttons have distinct IDs, and the first page
             // uses a dedicated refresh ID to avoid colliding with the Queue tab.
-            rows.push(Component::action_row([
+            rows.push(ActionRow::new([
                 button(
                     &format!("queue-prev:{}", page.saturating_sub(1)),
                     "Earlier",
@@ -263,7 +250,7 @@ fn controls(
             ]));
         }
         View::Mixer => {
-            rows.push(Component::action_row([0, 25, 50, 75, 100].map(|percent| {
+            rows.push(ActionRow::new([0, 25, 50, 75, 100].map(|percent| {
                 button(
                     &format!("volume:{percent}"),
                     if percent == 0 {
@@ -279,8 +266,8 @@ fn controls(
         }
         View::Player | View::History => {
             if let Some(url) = source {
-                rows.push(Component::action_row([
-                    Component::link_button(url).with_label("Open source")
+                rows.push(ActionRow::new([
+                    json!({"type": 2, "style": 5, "url": url, "label": "Open source"}),
                 ]));
             }
         }
@@ -293,7 +280,7 @@ async fn render(
     guild_id: GuildId,
     view: View,
     status: Option<&str>,
-) -> (Embed, Vec<Component>) {
+) -> (Embed, Vec<ActionRow>) {
     let (snapshot, mode) = {
         let players = state.player_manager.read().await;
         (players.snapshot(guild_id), players.loop_mode(guild_id))
@@ -354,89 +341,51 @@ async fn render(
 }
 
 pub(crate) fn owns(interaction: &Interaction) -> bool {
-    matches!(
-        interaction.kind,
-        InteractionType::MESSAGE_COMPONENT | InteractionType::MODAL_SUBMIT
-    ) && interaction
-        .data
-        .as_ref()
-        .and_then(|data| data.get("custom_id"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|id| id.starts_with(PREFIX))
-}
-
-async fn acknowledge(
-    rest: &RestClient,
-    interaction: &Interaction,
-    response: InteractionResponse,
-) -> PanelResult {
-    rest.create_interaction_response(
-        interaction.id,
-        interaction.token.expose(),
-        &response,
-        &CreateInteractionResponseQuery::default(),
-    )
-    .await?;
-    Ok(())
+    matches!(interaction.kind, 3 | 5)
+        && interaction
+            .data
+            .as_ref()
+            .and_then(|data| data["custom_id"].as_str())
+            .is_some_and(|id| id.starts_with(PREFIX))
 }
 
 async fn private_notice(
-    rest: &RestClient,
+    http: &DiscordHttp,
     interaction: &Interaction,
     message: &str,
-) -> PanelResult {
-    acknowledge(
-        rest,
+) -> Result<()> {
+    http.callback(
         interaction,
-        InteractionResponse::message(InteractionMessageData {
-            embeds: vec![ui::notice("Sonoryn", message)],
-            flags: Some(MessageFlags::EPHEMERAL),
-            ..Default::default()
-        }),
+        4,
+        Some(json!({"embeds": [ui::notice("Sonoryn", message)], "flags": 64})),
     )
     .await
 }
 
 async fn edit_panel(
-    rest: &RestClient,
+    http: &DiscordHttp,
     interaction: &Interaction,
     embed: Embed,
-    components: Vec<Component>,
-) -> PanelResult {
-    rest.edit_original_interaction_response(
-        interaction.application_id,
-        interaction.token.expose(),
-        &EditWebhookMessage {
-            embeds: Some(Some(vec![embed])),
-            components: Some(Some(components)),
-            ..Default::default()
-        },
-        &EditInteractionMessageQuery::default(),
+    components: Vec<ActionRow>,
+) -> Result<()> {
+    http.edit_original(
+        interaction,
+        json!({"embeds": [embed], "components": components}),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
-fn modal() -> serde_json::Result<Modal> {
-    // Discord's Label (type 18) wraps the text input in its singular
-    // component field; Gloamwire preserves that field in Component::extra.
-    serde_json::from_value(serde_json::json!({
-        "custom_id": ADD_MODAL,
-        "title": "Add a track",
-        "components": [{
-            "type": 18,
-            "label": "Song URL or search query",
-            "component": {
-                "type": 4,
-                "custom_id": INPUT_ID,
-                "style": 1,
-                "required": true,
-                "min_length": 1,
-                "max_length": 200,
-                "placeholder": "Artist, track title, or URL"
-            }
-        }]
-    }))
+fn modal() -> Result<Value> {
+    let field = ModalField::text(
+        CustomId::new(INPUT_ID)?,
+        "Song URL or search query",
+        TextInputStyle::Short,
+    )?
+    .length_range(1, 200)?;
+    let modal = Modal::new(CustomId::new(ADD_MODAL)?, "Add a track", vec![field])?;
+    let mut data = serde_json::to_value(modal)?;
+    data["components"][0]["component"]["placeholder"] = json!("Artist, track title, or URL");
+    Ok(data)
 }
 
 fn submitted_query(data: &serde_json::Value) -> Option<&str> {
@@ -456,70 +405,45 @@ fn submitted_query(data: &serde_json::Value) -> Option<&str> {
 }
 
 pub(crate) async fn handle(
-    rest: &RestClient,
+    http: &DiscordHttp,
     state: &AppState,
     interaction: &Interaction,
     busy: bool,
-) -> PanelResult {
+) -> Result<()> {
     if busy {
-        return private_notice(rest, interaction, "The player is busy. Please try again.").await;
+        return private_notice(http, interaction, "The player is busy. Please try again.").await;
     }
     let Some(guild_id) = interaction.guild_id else {
-        return private_notice(rest, interaction, "Open the player in a server.").await;
+        return private_notice(http, interaction, "Open the player in a server.").await;
     };
-    if interaction.kind == InteractionType::MODAL_SUBMIT {
-        let Some(data) = interaction.modal_submit_data()? else {
-            return private_notice(rest, interaction, "Invalid track form.").await;
-        };
-        if data.custom_id != ADD_MODAL {
-            return private_notice(rest, interaction, "That form is no longer supported.").await;
+    let Some(data) = interaction.data.as_ref() else {
+        return private_notice(http, interaction, "This control is outdated. Open /player.").await;
+    };
+    if interaction.kind == 5 {
+        if data["custom_id"] != ADD_MODAL {
+            return private_notice(http, interaction, "That form is no longer supported.").await;
         }
-        let Some(query) = interaction.data.as_ref().and_then(submitted_query) else {
-            return private_notice(rest, interaction, "Enter a song or URL (1–200 characters).")
+        let Some(query) = submitted_query(data) else {
+            return private_notice(http, interaction, "Enter a song or URL (1–200 characters).")
                 .await;
         };
-        acknowledge(
-            rest,
-            interaction,
-            InteractionResponse {
-                kind: InteractionCallbackType::DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
-                data: Some(InteractionCallbackData::Message(Box::new(
-                    InteractionMessageData {
-                        flags: Some(MessageFlags::EPHEMERAL),
-                        ..Default::default()
-                    },
-                ))),
-            },
-        )
-        .await?;
+        http.callback(interaction, 5, Some(json!({"flags": 64})))
+            .await?;
         let embed = play::enqueue_card(state, interaction, query.to_owned()).await;
-        return edit_panel(rest, interaction, embed, launch_buttons()).await;
+        return edit_panel(http, interaction, embed, launch_buttons()).await;
     }
-    let Some(button) = interaction.button_data()? else {
-        return private_notice(rest, interaction, "This control is not a button.").await;
-    };
-    let Some(action) = parse_action(&button.custom_id) else {
-        return private_notice(rest, interaction, "This control is outdated. Open /player.").await;
+    if data["component_type"] != 2 {
+        return private_notice(http, interaction, "This control is not a button.").await;
+    }
+    let Some(action) = data["custom_id"].as_str().and_then(parse_action) else {
+        return private_notice(http, interaction, "This control is outdated. Open /player.").await;
     };
     if action == Action::Add {
-        return acknowledge(
-            rest,
-            interaction,
-            InteractionResponse {
-                kind: InteractionCallbackType::MODAL,
-                data: Some(InteractionCallbackData::Modal(modal()?)),
-            },
-        )
-        .await;
+        return http.callback(interaction, 9, Some(modal()?)).await;
     }
 
     // Acknowledge before waiting for cache locks, voice workers, or rendering.
-    acknowledge(
-        rest,
-        interaction,
-        InteractionResponse::new(InteractionCallbackType::DEFERRED_UPDATE_MESSAGE),
-    )
-    .await?;
+    http.callback(interaction, 6, None).await?;
     let (view, status) = if let Action::View(view) = action {
         (view, None)
     } else {
@@ -534,7 +458,7 @@ pub(crate) async fn handle(
         )
     };
     let (embed, components) = render(state, guild_id, view, status.as_deref()).await;
-    edit_panel(rest, interaction, embed, components).await
+    edit_panel(http, interaction, embed, components).await
 }
 
 async fn apply(
@@ -543,7 +467,7 @@ async fn apply(
     guild_id: GuildId,
     action: Action,
 ) -> String {
-    let Some(user_id) = playback::invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         return "I could not identify the invoking user.".to_owned();
     };
     let Some(channel_id) = playback::current_voice_channel(state, guild_id, user_id).await else {
@@ -675,10 +599,10 @@ mod tests {
             for row in rows {
                 assert!((1..=5).contains(&row.components.len()));
                 for component in row.components {
-                    if let Some(id) = component.custom_id {
+                    if let Some(id) = component["custom_id"].as_str() {
                         assert!(id.len() <= 100);
-                        assert!(ids.insert(id.clone()), "duplicate {id}");
-                        assert!(parse_action(&id).is_some(), "unroutable {id}");
+                        assert!(ids.insert(id.to_owned()), "duplicate {id}");
+                        assert!(parse_action(id).is_some(), "unroutable {id}");
                     }
                 }
             }
@@ -687,7 +611,7 @@ mod tests {
 
     #[test]
     fn modal_uses_modern_label_and_accepts_only_the_expected_input() {
-        let form = serde_json::to_value(modal().expect("modal")).expect("serialize");
+        let form = modal().expect("modal");
         assert_eq!(form["components"][0]["component"]["custom_id"], INPUT_ID);
         let submission = serde_json::json!({
             "components": [{"type": 18, "component": {"type": 4, "custom_id": INPUT_ID, "value": "  a song  "}}]

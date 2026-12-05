@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use gloam_commands::prelude::*;
-use gloamwire::model::{ChannelId, GuildId, UserId};
+use super::interaction::{Context, Result};
+use talos::{ChannelId, GuildId};
 use tokio::sync::oneshot;
 
 use super::ui::ReplyUi;
@@ -11,21 +11,7 @@ use crate::{
     state::AppState,
 };
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![seek, volume]
-}
-
-#[command(
-    description = "Seek the current track to a playback position",
-    guild_only
-)]
-pub(crate) async fn seek(
-    ctx: Context<AppState>,
-    #[description = "Position as seconds, M:SS, or H:MM:SS"]
-    #[min_length = 1]
-    #[max_length = 20]
-    position: String,
-) -> Result<()> {
+pub(crate) async fn seek(ctx: Context, position: String) -> Result<()> {
     let Some(position) = parse_seek_position(&position) else {
         ctx.reply_status("Use a seek position like `90`, `1:30`, or `1:02:03`.")
             .await?;
@@ -65,14 +51,7 @@ pub(crate) async fn seek(
     Ok(())
 }
 
-#[command(description = "Set playback volume from 0 to 100 percent", guild_only)]
-pub(crate) async fn volume(
-    ctx: Context<AppState>,
-    #[description = "Volume percentage"]
-    #[min = 0]
-    #[max = 100]
-    percent: i64,
-) -> Result<()> {
+pub(crate) async fn volume(ctx: Context, percent: i64) -> Result<()> {
     let Ok(percent) = u8::try_from(percent) else {
         ctx.reply_status("Volume must be between 0 and 100 percent.")
             .await?;
@@ -108,23 +87,21 @@ pub(crate) async fn volume(
     Ok(())
 }
 
-async fn require_voice_channel(ctx: &Context<AppState>) -> Result<Option<(GuildId, ChannelId)>> {
+async fn require_voice_channel(ctx: &Context) -> Result<Option<(GuildId, ChannelId)>> {
     let interaction = ctx.interaction();
     let Some(guild_id) = interaction.guild_id else {
         ctx.reply_status("This command can only be used in a server.")
             .await?;
         return Ok(None);
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(None);
     };
     let channel_id = {
         let cache = ctx.data().cache.read().await;
-        cache
-            .voice_state(guild_id, user_id)
-            .and_then(|state| state.channel_id)
+        cache.channel(guild_id, user_id)
     };
     let Some(channel_id) = channel_id else {
         ctx.reply_status("Join my voice channel first to control playback.")
@@ -163,15 +140,6 @@ async fn playback_action(
             "The voice worker ended before returning a playback result.".to_owned(),
         )
     })
-}
-
-fn invoking_user_id(interaction: &gloamwire::model::Interaction) -> Option<UserId> {
-    interaction
-        .member
-        .as_ref()
-        .and_then(|member| member.user.as_ref())
-        .map(|user| user.id)
-        .or_else(|| interaction.user.as_ref().map(|user| user.id))
 }
 
 fn parse_seek_position(value: &str) -> Option<Duration> {

@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use gloamwire::voice::{VoiceOpusFrame, VoiceOpusFrameDuration, VoiceResult};
 use thiserror::Error;
 
 use super::PlayableMedia;
@@ -20,28 +19,19 @@ use super::PlayableMedia;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedOpusFrame {
     payload: Vec<u8>,
-    duration: VoiceOpusFrameDuration,
 }
 
 impl EncodedOpusFrame {
+    pub const SAMPLES_PER_CHANNEL: u16 = 960;
+
     #[must_use]
-    pub fn new(payload: Vec<u8>, duration: VoiceOpusFrameDuration) -> Self {
-        Self { payload, duration }
+    pub fn new(payload: Vec<u8>) -> Self {
+        Self { payload }
     }
 
     #[must_use]
     pub fn payload(&self) -> &[u8] {
         &self.payload
-    }
-
-    #[must_use]
-    pub const fn duration(&self) -> VoiceOpusFrameDuration {
-        self.duration
-    }
-
-    /// Borrows this owned packet as Gloamwire's voice-send boundary.
-    pub fn as_voice_frame(&self) -> VoiceResult<VoiceOpusFrame<'_>> {
-        VoiceOpusFrame::new(&self.payload, self.duration)
     }
 }
 

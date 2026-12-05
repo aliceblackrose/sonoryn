@@ -240,7 +240,6 @@ fn opus_header(head: &[u8]) -> Result<(usize, i32), DecodeError> {
 mod tests {
     use std::{io::Cursor, sync::atomic::AtomicBool, time::Duration};
 
-    use gloamwire::voice::VoiceOpusFrameDuration;
     use tokio::sync::mpsc;
 
     use super::{decode, opus_header};
@@ -280,7 +279,6 @@ mod tests {
             let mut count = 0;
             while let Ok(message) = receiver.try_recv() {
                 let frame = message.expect("frame").expect("audio packet");
-                assert_eq!(frame.duration(), VoiceOpusFrameDuration::TwentyMs);
                 assert_eq!(
                     opus_pure::packet::samples_48k(frame.payload()).unwrap(),
                     960

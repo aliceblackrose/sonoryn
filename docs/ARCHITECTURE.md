@@ -2,49 +2,25 @@
 
 ## Ownership boundaries
 
-Sonoryn deliberately builds on the two lower-level projects instead of wrapping them with competing abstractions.
+### Talos owns
 
-### Gloamwire owns
-
-- Discord REST and rate limiting.
-- Main Gateway lifecycle and event models.
-- Voice Gateway lifecycle.
-- UDP discovery and protocol selection.
-- RTP sequencing and transport encryption.
-- Opus frame boundary/pacing primitives.
-- DAVE protocol and media-encryption machinery once completed.
-
-### `gloam-commands` owns
-
-- Slash-command declaration macros.
-- Typed command option extraction.
-- Command registration metadata.
-- Interaction acknowledgement/reply lifecycle.
-- Command policy, hooks, autocomplete, and dispatch.
+- Discord application and resource IDs.
+- Main Gateway discovery, event delivery, and voice state commands.
+- Voice Gateway lifecycle, UDP discovery, DAVE, RTP, and pacing queued Opus packets.
+- Button, modal, and autocomplete choice payloads.
 
 ### Sonoryn owns
 
-- Music commands and UX.
-- Voice-member lookup policy.
-- Per-guild player lifecycle.
-- Track queues and playback state.
-- Source resolution.
-- Decoder/encoder orchestration.
-- Player supervision, idle behavior, and music-specific observability.
-
-## Dependency invariant
-
-Sonoryn must have exactly one effective `gloamwire` crate instance.
-
-`gloam-commands::Context`, `Framework`, `RestClient`, Discord IDs, Gateway events, and Sonoryn's direct voice APIs all exchange Gloamwire-owned types. If `gloam-commands` is compiled against one Gloamwire git revision while Sonoryn directly uses another, Rust treats those types as belonging to separate crates even when the source names match.
-
-The command framework's Gloamwire pin therefore has to be advanced before Sonoryn adds its final dependency manifest. Sonoryn should then pin both repositories to exact compatible commits rather than float on `main` in production.
+- Command metadata, dispatch, and Discord HTTP calls for bulk registration and Gateway interaction responses.
+- A voice channel cache populated by guild snapshots and voice state events.
+- Player supervision, idle behavior, queues, history, and durable playback state.
+- Source resolution and decoding through the native media pipeline.
 
 ## Top-level runtime
 
-Sonoryn owns the Discord Gateway loop rather than calling `Framework::run()`.
+A dedicated task drives Talos with the `GUILDS` and `GUILD_VOICE_STATES` intents. The task delivers ordered dispatches to the application over a bounded channel. Interaction handlers run in separate tasks so command work can wait for voice operations and the Gateway can still deliver their responses.
 
-The managed command-framework runtime intentionally requests no Gateway intents because slash-command interactions do not require any. Music playback does require `GUILD_VOICE_STATES`, and joining/leaving voice also requires access to the live Gateway connection for opcode 4 Update Voice State.
+The Gateway task attempts bounded Resume on recoverable disconnects and rediscovers the Gateway when Discord requires a fresh Identify. A fresh READY resets the voice cache and restores eligible playback from checkpoints.
 
 Initial runtime shape:
 
@@ -164,30 +140,14 @@ A command handler sends a message and waits only for a bounded response/acknowle
 
 ## Voice join flow
 
-1. `/play` resolves the invoking guild and user.
-2. `VoiceIndex` returns the user's current voice channel.
-3. Sonoryn ensures a guild player exists.
-4. The player sends `GatewayCommand::JoinVoice`.
-5. The Gateway task sends `UpdateVoiceState` through Gloamwire.
-6. Discord emits the bot's `VOICE_STATE_UPDATE` and guild `VOICE_SERVER_UPDATE` in either order.
-7. A `VoiceRendezvous` collects both events.
-8. Once ready, a dedicated voice worker establishes the Gloamwire voice session.
-9. The voice worker continuously polls the Voice Gateway while also accepting player commands.
-10. Playback begins only after DAVE is negotiated and a usable media session exists.
+1. `/play` looks up the invoking user's current voice channel.
+2. The command requests a join through the application loop.
+3. Talos's `VoiceControl` queues the Gateway voice-state update.
+4. Talos's `VoiceJoin` collects Discord's bot voice state and voice server dispatches in either order.
+5. A dedicated worker runs the Talos voice session alongside playback controls and the decoder stream.
+6. Playback begins after Talos emits `EncryptionReady`.
 
-## Why the first version is unsharded
-
-Gloamwire's current `ShardManager` owns each `GatewayConnection` in an internal task and exposes only a merged inbound event receiver plus shutdown. It does not currently expose a routed way to send Update Voice State to the shard responsible for a guild.
-
-The first Sonoryn runtime therefore owns a `GatewayConnection` directly. This is an implementation constraint, not a player API assumption.
-
-Later, Gloamwire should expose routed shard operations such as:
-
-```rust,ignore
-shards.update_voice_state(guild_id, update).await?;
-```
-
-or a general routed outbound command channel. Sonoryn can then replace the Gateway owner without changing command or player actor APIs.
+The runtime uses one Gateway shard. Talos associates each voice control channel with its owning shard.
 
 ## DAVE boundary
 
@@ -205,9 +165,7 @@ source
   -> UDP send
 ```
 
-Sonoryn should never implement MLS or DAVE cryptographic primitives itself. Gloamwire exposes the protocol lifecycle and a media-transform boundary; the concrete DAVE provider belongs there.
-
-The implementation should prefer a maintained, interoperable implementation over custom cryptography. Any provider must be hidden behind Gloamwire's feature/API boundary so Sonoryn's player code only asks to protect an encoded frame.
+Sonoryn supplies complete Opus packets and a per-channel sample count. Talos handles the media transforms and UDP transport.
 
 ## Audio pipeline
 

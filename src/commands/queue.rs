@@ -1,11 +1,11 @@
 use std::fmt::Write;
 
-use gloam_commands::prelude::*;
-use gloamwire::model::{ChannelId, GuildId, UserId};
+use super::interaction::{Context, Result};
 use sonoryn::{
     media::Track,
     player::{LoopMode, PlayerSnapshot},
 };
+use talos::{ChannelId, GuildId};
 use tokio::sync::oneshot;
 
 use super::{panel, ui::ReplyUi};
@@ -19,12 +19,7 @@ const QUEUE_PAGE_SIZE: usize = 10;
 const HISTORY_PREVIEW_LIMIT: usize = 10;
 const TRACK_TITLE_LIMIT: usize = 64;
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![shuffle, loop_mode, queue_page, previous, history]
-}
-
-#[command(description = "Shuffle the queued tracks", guild_only)]
-pub(crate) async fn shuffle(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn shuffle(ctx: Context) -> Result<()> {
     let Some(guild_id) = require_queue_control_context(&ctx).await? else {
         return Ok(());
     };
@@ -43,19 +38,7 @@ pub(crate) async fn shuffle(ctx: Context<AppState>) -> Result<()> {
     Ok(())
 }
 
-#[command(
-    name = "loop",
-    description = "Show or change the playback loop mode",
-    guild_only
-)]
-pub(crate) async fn loop_mode(
-    ctx: Context<AppState>,
-    #[description = "Loop mode"]
-    #[choice(name = "Off", value = "off")]
-    #[choice(name = "Track", value = "track")]
-    #[choice(name = "Queue", value = "queue")]
-    mode: Option<String>,
-) -> Result<()> {
+pub(crate) async fn loop_mode(ctx: Context, mode: Option<String>) -> Result<()> {
     let Some(guild_id) = require_queue_control_context(&ctx).await? else {
         return Ok(());
     };
@@ -83,17 +66,7 @@ pub(crate) async fn loop_mode(
     Ok(())
 }
 
-#[command(
-    name = "queue-page",
-    description = "Show a page of the current music queue",
-    guild_only
-)]
-pub(crate) async fn queue_page(
-    ctx: Context<AppState>,
-    #[description = "One-based queue page"]
-    #[min = 1]
-    page: Option<i64>,
-) -> Result<()> {
+pub(crate) async fn queue_page(ctx: Context, page: Option<i64>) -> Result<()> {
     let page = page.unwrap_or(1);
     let Some(page_index) = page_index(page) else {
         ctx.reply_status("That queue page is invalid.").await?;
@@ -103,11 +76,7 @@ pub(crate) async fn queue_page(
     panel::reply_view(&ctx, panel::View::Queue(page_index)).await
 }
 
-#[command(
-    description = "Play the previous track from this guild's history",
-    guild_only
-)]
-pub(crate) async fn previous(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn previous(ctx: Context) -> Result<()> {
     let Some((guild_id, channel_id)) = require_voice_channel(&ctx, "control playback").await?
     else {
         return Ok(());
@@ -133,8 +102,7 @@ pub(crate) async fn previous(ctx: Context<AppState>) -> Result<()> {
     Ok(())
 }
 
-#[command(description = "Show recent playback history", guild_only)]
-pub(crate) async fn history(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn history(ctx: Context) -> Result<()> {
     panel::reply_view(&ctx, panel::View::History).await
 }
 
@@ -248,7 +216,7 @@ fn escape_markdown(value: &str) -> String {
     escaped
 }
 
-async fn require_queue_control_context(ctx: &Context<AppState>) -> Result<Option<GuildId>> {
+async fn require_queue_control_context(ctx: &Context) -> Result<Option<GuildId>> {
     let Some((guild_id, channel_id)) = require_voice_channel(ctx, "edit the queue").await? else {
         return Ok(None);
     };
@@ -290,7 +258,7 @@ async fn require_queue_control_context(ctx: &Context<AppState>) -> Result<Option
 }
 
 async fn require_voice_channel(
-    ctx: &Context<AppState>,
+    ctx: &Context,
     purpose: &str,
 ) -> Result<Option<(GuildId, ChannelId)>> {
     let interaction = ctx.interaction();
@@ -299,16 +267,14 @@ async fn require_voice_channel(
             .await?;
         return Ok(None);
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(None);
     };
     let channel_id = {
         let cache = ctx.data().cache.read().await;
-        cache
-            .voice_state(guild_id, user_id)
-            .and_then(|state| state.channel_id)
+        cache.channel(guild_id, user_id)
     };
     let Some(channel_id) = channel_id else {
         ctx.reply_status(format!("Join my voice channel first to {purpose}."))
@@ -348,26 +314,17 @@ async fn playback_action(
     })
 }
 
-fn invoking_user_id(interaction: &gloamwire::model::Interaction) -> Option<UserId> {
-    interaction
-        .member
-        .as_ref()
-        .and_then(|member| member.user.as_ref())
-        .map(|user| user.id)
-        .or_else(|| interaction.user.as_ref().map(|user| user.id))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use gloamwire::model::UserId;
     use sonoryn::{
         media::{
             RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest, TrackSource,
         },
         player::{LoopMode, PlayerSnapshot},
     };
+    use talos::UserId;
 
     use super::{loop_mode_name, page_index, render_history, render_queue_page};
 
@@ -375,7 +332,7 @@ mod tests {
         Track::from_resolved(
             TrackId::new(id),
             TrackRequest::new(format!("track {id}")).expect("request"),
-            RequestedBy::new(UserId::new(7)),
+            RequestedBy::new(UserId::new(7).unwrap()),
             ResolvedTrack {
                 source: TrackSource::YouTube,
                 metadata: TrackMetadata {

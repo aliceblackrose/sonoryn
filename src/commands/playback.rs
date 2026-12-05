@@ -1,11 +1,8 @@
 use std::fmt::Write;
 
-use gloam_commands::prelude::*;
-use gloamwire::model::{ChannelId, GuildId, UserId};
-use sonoryn::{
-    media::{RequestedBy, Track, TrackRequest},
-    player::{PlayerSnapshot, QUEUE_CAPACITY_MESSAGE},
-};
+use super::interaction::{Context, Result};
+use sonoryn::{media::Track, player::PlayerSnapshot};
+use talos::{ChannelId, GuildId, UserId};
 use tokio::sync::oneshot;
 
 use super::{
@@ -14,165 +11,14 @@ use super::{
 };
 
 use crate::{
-    gateway_control::{GatewayControl, PlaybackAction, PlaybackControlResult, VoiceJoinResult},
+    gateway_control::{GatewayControl, PlaybackAction, PlaybackControlResult},
     state::AppState,
 };
 
 const QUEUE_PREVIEW_LIMIT: usize = 10;
 const TRACK_TITLE_LIMIT: usize = 64;
-const ERROR_MESSAGE_LIMIT: usize = 240;
 
-pub(crate) fn command_list() -> Vec<gloam_commands::SlashCommand<AppState>> {
-    commands![
-        play, skip, pause, resume, stop, remove, move_track, queue, nowplaying
-    ]
-}
-
-#[command(description = "Play a song or add it to the queue", guild_only)]
-pub(crate) async fn play(
-    ctx: Context<AppState>,
-    #[description = "Song URL or search query"]
-    #[min_length = 1]
-    #[max_length = 200]
-    query: String,
-) -> Result<()> {
-    let interaction = ctx.interaction();
-    let Some(guild_id) = interaction.guild_id else {
-        ctx.reply_status("This command can only be used in a server.")
-            .await?;
-        return Ok(());
-    };
-    let Some(user_id) = invoking_user_id(interaction) else {
-        ctx.reply_status("I could not determine the invoking user.")
-            .await?;
-        return Ok(());
-    };
-    if current_voice_channel(ctx.data(), guild_id, user_id)
-        .await
-        .is_none()
-    {
-        ctx.reply_status("Join a voice channel first, then run `/play`.")
-            .await?;
-        return Ok(());
-    }
-
-    let request = match TrackRequest::new(query) {
-        Ok(request) => request,
-        Err(message) => {
-            ctx.reply_status(message).await?;
-            return Ok(());
-        }
-    };
-
-    ctx.defer_ephemeral().await?;
-    let resolved = match ctx.data().resolver.resolve(&request).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let message = escape_markdown(&truncate_chars(&error.to_string(), ERROR_MESSAGE_LIMIT));
-            ctx.reply_status(format!("I could not resolve that track: {message}"))
-                .await?;
-            return Ok(());
-        }
-    };
-
-    let Some(channel_id) = current_voice_channel(ctx.data(), guild_id, user_id).await else {
-        ctx.reply_status("You left voice while I was resolving that track.")
-            .await?;
-        return Ok(());
-    };
-
-    match ensure_voice(ctx.data(), guild_id, channel_id).await {
-        VoiceJoinResult::Joined { .. } => {}
-        VoiceJoinResult::AlreadyConnected {
-            channel_id: connected,
-        } if connected == channel_id => {}
-        VoiceJoinResult::AlreadyConnected {
-            channel_id: connected,
-        } => {
-            ctx.reply_status(format!(
-                "I am already connected to <#{}>. Join that channel to control playback.",
-                connected.get()
-            ))
-            .await?;
-            return Ok(());
-        }
-        VoiceJoinResult::InProgress { channel_id } => {
-            ctx.reply_status(format!(
-                "A voice join for <#{}> is already in progress. Try `/play` again once it connects.",
-                channel_id.get()
-            ))
-            .await?;
-            return Ok(());
-        }
-        VoiceJoinResult::Cancelled => {
-            ctx.reply_status("The voice join was cancelled.").await?;
-            return Ok(());
-        }
-        VoiceJoinResult::Failed(error) => {
-            ctx.reply_status(error).await?;
-            return Ok(());
-        }
-    }
-
-    let (track, queue_position) = {
-        let mut players = ctx.data().player_manager.write().await;
-        if !players.can_enqueue(guild_id, 1) {
-            drop(players);
-            ctx.reply_status(QUEUE_CAPACITY_MESSAGE).await?;
-            return Ok(());
-        }
-        players.enqueue_resolved(guild_id, request, RequestedBy::new(user_id), resolved)
-    };
-
-    match playback_control(ctx.data(), guild_id, channel_id, PlaybackAction::Wake).await {
-        PlaybackControlResult::Accepted => {
-            let snapshot = {
-                let players = ctx.data().player_manager.read().await;
-                players.snapshot(guild_id)
-            };
-            if snapshot
-                .now_playing
-                .as_ref()
-                .is_some_and(|current| current.id == track.id)
-            {
-                ctx.reply_status(format!("Playing {}", format_track(&track)))
-                    .await?;
-            } else {
-                ctx.reply_status(format!(
-                    "Queued {} at position {queue_position}.",
-                    format_track(&track)
-                ))
-                .await?;
-            }
-        }
-        PlaybackControlResult::NotConnected => {
-            ctx.reply_status("The voice worker disconnected before playback could start.")
-                .await?;
-        }
-        PlaybackControlResult::WrongVoiceChannel { channel_id } => {
-            ctx.reply_status(format!(
-                "I am connected to <#{}>. Join that channel to control playback.",
-                channel_id.get()
-            ))
-            .await?;
-        }
-        PlaybackControlResult::NothingPlaying => {
-            ctx.reply_status("The track was queued, but the player did not start it.")
-                .await?;
-        }
-        PlaybackControlResult::AlreadyPaused | PlaybackControlResult::AlreadyPlaying => {
-            ctx.reply_status(format!("Queued {}.", format_track(&track)))
-                .await?;
-        }
-        PlaybackControlResult::Failed(error) => {
-            ctx.reply_status(error).await?;
-        }
-    }
-    Ok(())
-}
-
-#[command(description = "Skip the current track", guild_only)]
-pub(crate) async fn skip(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn skip(ctx: Context) -> Result<()> {
     run_simple_control(
         &ctx,
         PlaybackAction::Skip,
@@ -182,8 +28,7 @@ pub(crate) async fn skip(ctx: Context<AppState>) -> Result<()> {
     .await
 }
 
-#[command(description = "Pause the current track", guild_only)]
-pub(crate) async fn pause(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn pause(ctx: Context) -> Result<()> {
     run_simple_control(
         &ctx,
         PlaybackAction::Pause,
@@ -193,8 +38,7 @@ pub(crate) async fn pause(ctx: Context<AppState>) -> Result<()> {
     .await
 }
 
-#[command(description = "Resume a paused track", guild_only)]
-pub(crate) async fn resume(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn resume(ctx: Context) -> Result<()> {
     run_simple_control(
         &ctx,
         PlaybackAction::Resume,
@@ -204,8 +48,7 @@ pub(crate) async fn resume(ctx: Context<AppState>) -> Result<()> {
     .await
 }
 
-#[command(description = "Stop playback and clear the queue", guild_only)]
-pub(crate) async fn stop(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn stop(ctx: Context) -> Result<()> {
     run_simple_control(
         &ctx,
         PlaybackAction::Stop,
@@ -215,16 +58,7 @@ pub(crate) async fn stop(ctx: Context<AppState>) -> Result<()> {
     .await
 }
 
-#[command(
-    description = "Remove a queued track by its queue position",
-    guild_only
-)]
-pub(crate) async fn remove(
-    ctx: Context<AppState>,
-    #[description = "One-based queue position"]
-    #[min = 1]
-    position: i64,
-) -> Result<()> {
+pub(crate) async fn remove(ctx: Context, position: i64) -> Result<()> {
     let Some(guild_id) = require_queue_control_context(&ctx).await? else {
         return Ok(());
     };
@@ -254,20 +88,7 @@ pub(crate) async fn remove(
     Ok(())
 }
 
-#[command(
-    name = "move",
-    description = "Move a queued track to another queue position",
-    guild_only
-)]
-pub(crate) async fn move_track(
-    ctx: Context<AppState>,
-    #[description = "Current one-based queue position"]
-    #[min = 1]
-    from: i64,
-    #[description = "New one-based queue position"]
-    #[min = 1]
-    to: i64,
-) -> Result<()> {
+pub(crate) async fn move_track(ctx: Context, from: i64, to: i64) -> Result<()> {
     let Some(guild_id) = require_queue_control_context(&ctx).await? else {
         return Ok(());
     };
@@ -307,8 +128,7 @@ pub(crate) async fn move_track(
     Ok(())
 }
 
-#[command(description = "Show the current music queue", guild_only)]
-pub(crate) async fn queue(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn queue(ctx: Context) -> Result<()> {
     let Some(guild_id) = ctx.interaction().guild_id else {
         ctx.reply_status("This command can only be used in a server.")
             .await?;
@@ -329,16 +149,12 @@ pub(crate) async fn queue(ctx: Context<AppState>) -> Result<()> {
     Ok(())
 }
 
-#[command(
-    description = "Show the track Sonoryn is currently playing",
-    guild_only
-)]
-pub(crate) async fn nowplaying(ctx: Context<AppState>) -> Result<()> {
+pub(crate) async fn nowplaying(ctx: Context) -> Result<()> {
     panel::reply_view(&ctx, panel::View::Player).await
 }
 
 async fn run_simple_control(
-    ctx: &Context<AppState>,
+    ctx: &Context,
     action: PlaybackAction,
     accepted: &str,
     idle: &str,
@@ -349,7 +165,7 @@ async fn run_simple_control(
             .await?;
         return Ok(());
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(());
@@ -377,14 +193,14 @@ async fn run_simple_control(
     Ok(())
 }
 
-async fn require_queue_control_context(ctx: &Context<AppState>) -> Result<Option<GuildId>> {
+async fn require_queue_control_context(ctx: &Context) -> Result<Option<GuildId>> {
     let interaction = ctx.interaction();
     let Some(guild_id) = interaction.guild_id else {
         ctx.reply_status("This command can only be used in a server.")
             .await?;
         return Ok(None);
     };
-    let Some(user_id) = invoking_user_id(interaction) else {
+    let Some(user_id) = interaction.user_id() else {
         ctx.reply_status("I could not determine the invoking user.")
             .await?;
         return Ok(None);
@@ -438,33 +254,7 @@ pub(super) async fn current_voice_channel(
     user_id: UserId,
 ) -> Option<ChannelId> {
     let cache = data.cache.read().await;
-    cache
-        .voice_state(guild_id, user_id)
-        .and_then(|state| state.channel_id)
-}
-
-async fn ensure_voice(
-    data: &AppState,
-    guild_id: GuildId,
-    channel_id: ChannelId,
-) -> VoiceJoinResult {
-    let (response, result) = oneshot::channel();
-    if data
-        .gateway_control
-        .send(GatewayControl::JoinVoice {
-            guild_id,
-            channel_id,
-            response,
-        })
-        .await
-        .is_err()
-    {
-        return VoiceJoinResult::Failed("The Gateway control loop is unavailable.".to_owned());
-    }
-
-    result.await.unwrap_or_else(|_| {
-        VoiceJoinResult::Failed("The voice join ended before returning a result.".to_owned())
-    })
+    cache.channel(guild_id, user_id)
 }
 
 pub(super) async fn playback_control(
@@ -495,15 +285,6 @@ pub(super) async fn playback_control(
             "The voice worker ended before returning a playback result.".to_owned(),
         )
     })
-}
-
-pub(super) fn invoking_user_id(interaction: &gloamwire::model::Interaction) -> Option<UserId> {
-    interaction
-        .member
-        .as_ref()
-        .and_then(|member| member.user.as_ref())
-        .map(|user| user.id)
-        .or_else(|| interaction.user.as_ref().map(|user| user.id))
 }
 
 fn queue_index(position: i64) -> Option<usize> {
@@ -598,13 +379,13 @@ fn escape_markdown(value: &str) -> String {
 mod tests {
     use std::time::Duration;
 
-    use gloamwire::model::UserId;
     use sonoryn::{
         media::{
             RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest, TrackSource,
         },
         player::PlayerSnapshot,
     };
+    use talos::UserId;
 
     use super::{format_duration, queue_index, render_queue};
 
@@ -612,7 +393,7 @@ mod tests {
         Track::from_resolved(
             TrackId::new(id),
             TrackRequest::new(title).expect("request"),
-            RequestedBy::new(UserId::new(7)),
+            RequestedBy::new(UserId::new(7).unwrap()),
             ResolvedTrack {
                 source: TrackSource::YouTube,
                 metadata: TrackMetadata {

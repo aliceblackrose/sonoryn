@@ -2,14 +2,13 @@
 
 use std::future::Future;
 
-use gloam_commands::{Context, Result};
-use gloamwire::model::{Embed, EmbedAuthor, EmbedField, EmbedFooter, EmbedMedia};
+use super::interaction::{
+    Context, Embed, EmbedAuthor, EmbedField, EmbedFooter, EmbedMedia, Result,
+};
 use sonoryn::{
     media::{Track, TrackSource},
     player::{LoopMode, PlayerSnapshot},
 };
-
-use crate::state::AppState;
 
 const ACCENT: u32 = 0x8B5CF6;
 const DESCRIPTION_LIMIT: usize = 4096;
@@ -21,7 +20,7 @@ pub(super) trait ReplyUi {
     ) -> impl Future<Output = Result<()>> + Send;
 }
 
-impl ReplyUi for Context<AppState> {
+impl ReplyUi for Context {
     async fn reply_status(&self, message: impl Into<String> + Send) -> Result<()> {
         self.reply_ephemeral_embed(notice(format!("/{}", self.command_name()), message))
             .await
@@ -35,8 +34,6 @@ pub(super) fn notice(title: impl Into<String>, description: impl Into<String>) -
         color: Some(ACCENT),
         footer: Some(EmbedFooter {
             text: "SONORYN  •  Music player".to_owned(),
-            icon_url: None,
-            proxy_icon_url: None,
         }),
         ..Default::default()
     }
@@ -46,13 +43,13 @@ pub(super) fn field(name: impl Into<String>, value: impl Into<String>) -> EmbedF
     EmbedField {
         name: compact(&name.into(), 256),
         value: compact(&value.into(), 1024),
-        inline: Some(true),
+        inline: true,
     }
 }
 
 pub(super) fn section(name: impl Into<String>, value: impl Into<String>) -> EmbedField {
     let mut field = field(name, value);
-    field.inline = Some(false);
+    field.inline = false;
     field
 }
 
@@ -62,9 +59,6 @@ pub(super) fn track_card(status: &str, track: &Track, position: Option<usize>) -
     let mut embed = notice(&metadata.title, artist);
     embed.author = Some(EmbedAuthor {
         name: status.to_owned(),
-        url: None,
-        icon_url: None,
-        proxy_icon_url: None,
     });
     embed.url = public_url(&metadata.webpage_url);
     embed.thumbnail = artwork(track);
@@ -128,10 +122,7 @@ pub(super) fn queue_card(
 
 fn artwork(track: &Track) -> Option<EmbedMedia> {
     let url = public_url(track.metadata.artwork_url.as_deref()?)?;
-    Some(EmbedMedia {
-        url: Some(url),
-        ..Default::default()
-    })
+    Some(EmbedMedia { url })
 }
 
 fn public_url(value: &str) -> Option<String> {
@@ -186,8 +177,8 @@ fn compact(value: &str, limit: usize) -> String {
 mod tests {
     use std::time::Duration;
 
-    use gloamwire::model::UserId;
     use sonoryn::media::{RequestedBy, TrackId, TrackMetadata, TrackRequest};
+    use talos::UserId;
 
     use super::*;
 
@@ -196,7 +187,7 @@ mod tests {
             id: TrackId::new(1),
             request: TrackRequest::new("song").expect("request"),
             source: TrackSource::YouTube,
-            requested_by: RequestedBy::new(UserId::new(7)),
+            requested_by: RequestedBy::new(UserId::new(7).unwrap()),
             metadata: TrackMetadata {
                 title: "Song".to_owned(),
                 artist: Some("Artist".to_owned()),
