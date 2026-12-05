@@ -6,7 +6,7 @@ use gloamwire::model::{
 };
 use sonoryn::{
     media::{RequestedBy, ResolvedTrack, TrackRequest},
-    player::QUEUE_CAPACITY_MESSAGE,
+    player::{QUEUE_CAPACITY_MESSAGE, TrackPosition},
 };
 use tokio::sync::oneshot;
 
@@ -129,7 +129,7 @@ pub(super) async fn enqueue_card(
         VoiceJoinResult::Cancelled => return notice("The voice join was cancelled.".to_owned()),
         VoiceJoinResult::Failed(error) => return notice(error),
     }
-    let (track, queue_position) = {
+    let (track, _) = {
         let mut players = state.player_manager.write().await;
         if !players.can_enqueue(guild_id, 1) {
             return notice(QUEUE_CAPACITY_MESSAGE.to_owned());
@@ -137,16 +137,21 @@ pub(super) async fn enqueue_card(
         players.enqueue_resolved(guild_id, request, RequestedBy::new(user_id), resolved)
     };
     match playback_control(state, guild_id, channel_id, PlaybackAction::Wake).await {
-        PlaybackControlResult::Accepted => {
-            let snapshot = state.player_manager.read().await.snapshot(guild_id);
-            if snapshot
-                .now_playing
-                .as_ref()
-                .is_some_and(|current| current.id == track.id)
-            {
-                ui::track_card("Now playing", &track, None)
-            } else {
-                ui::track_card("Added to queue", &track, Some(queue_position))
+        PlaybackControlResult::Accepted
+        | PlaybackControlResult::AlreadyPaused
+        | PlaybackControlResult::AlreadyPlaying
+        | PlaybackControlResult::NothingPlaying => {
+            let position = state
+                .player_manager
+                .read()
+                .await
+                .track_position(guild_id, track.id);
+            match position {
+                Some(TrackPosition::Playing) => ui::track_card("Now playing", &track, None),
+                Some(TrackPosition::Queued(position)) => {
+                    ui::track_card("Added to queue", &track, Some(position))
+                }
+                None => notice("That track is no longer in the player or queue.".to_owned()),
             }
         }
         PlaybackControlResult::NotConnected => {
@@ -156,12 +161,6 @@ pub(super) async fn enqueue_card(
             "I am connected to <#{}>. Join that channel to control playback.",
             channel_id.get()
         )),
-        PlaybackControlResult::NothingPlaying => {
-            notice("The track was queued, but the player did not start it.".to_owned())
-        }
-        PlaybackControlResult::AlreadyPaused | PlaybackControlResult::AlreadyPlaying => {
-            ui::track_card("Added to queue", &track, Some(queue_position))
-        }
         PlaybackControlResult::Failed(error) => notice(error),
     }
 }

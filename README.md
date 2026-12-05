@@ -160,6 +160,8 @@ Sonoryn uses slash commands exclusively. No prefix-command parser is required.
 | `/ping` / `/voice` | Gateway and voice-state diagnostics |
 
 Queue positions are one-based and refer only to the queued entries under **Queue**. The currently playing track is not position 1.
+If adding a track starts playback, the response reflects the resulting queue order.
+If a requested `/queue-page` page is out of range, Sonoryn reports how many pages are available.
 
 ## Supported media and project status
 

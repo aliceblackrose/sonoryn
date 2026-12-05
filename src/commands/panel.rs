@@ -24,7 +24,6 @@ type PanelResult<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const PREFIX: &str = "sonoryn:panel:v1:";
 const ADD_MODAL: &str = "sonoryn:panel:v1:submit";
 const INPUT_ID: &str = "track-query";
-const PAGE_SIZE: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum View {
@@ -60,7 +59,7 @@ pub(super) async fn reply_view(ctx: &Context<AppState>, view: View) -> Result<()
             .reply_ephemeral_embed(ui::notice("Sonoryn", "Open the player in a server."))
             .await;
     };
-    let (embed, components) = render(ctx.data(), guild_id, view, None).await;
+    let (embed, components) = render(ctx.data(), guild_id, view, None, false).await;
     reply_card(ctx, embed, components).await
 }
 
@@ -139,7 +138,7 @@ fn parse_action(id: &str) -> Option<Action> {
 }
 
 fn page_count(snapshot: &PlayerSnapshot) -> usize {
-    snapshot.queue.len().max(1).div_ceil(PAGE_SIZE)
+    snapshot.queue.len().max(1).div_ceil(queue::QUEUE_PAGE_SIZE)
 }
 
 fn clamp_page(snapshot: &PlayerSnapshot, page: usize) -> usize {
@@ -239,6 +238,7 @@ fn controls(
     match view {
         View::Queue(page) => {
             let last = page_count(snapshot) - 1;
+            let page = page.min(last);
             // Disabled boundary buttons have distinct IDs, and the first page
             // uses a dedicated refresh ID to avoid colliding with the Queue tab.
             rows.push(Component::action_row([
@@ -293,6 +293,7 @@ async fn render(
     guild_id: GuildId,
     view: View,
     status: Option<&str>,
+    clamp_queue_page: bool,
 ) -> (Embed, Vec<Component>) {
     let (snapshot, mode) = {
         let players = state.player_manager.read().await;
@@ -300,7 +301,7 @@ async fn render(
     };
     let history = state.history_manager.read().await.snapshot(guild_id);
     let view = match view {
-        View::Queue(page) => View::Queue(clamp_page(&snapshot, page)),
+        View::Queue(page) if clamp_queue_page => View::Queue(clamp_page(&snapshot, page)),
         other => other,
     };
     let mut embed = match view {
@@ -533,7 +534,7 @@ pub(crate) async fn handle(
             Some(apply(state, interaction, guild_id, action).await),
         )
     };
-    let (embed, components) = render(state, guild_id, view, status.as_deref()).await;
+    let (embed, components) = render(state, guild_id, view, status.as_deref(), true).await;
     edit_panel(rest, interaction, embed, components).await
 }
 
@@ -651,6 +652,20 @@ mod tests {
         let snapshot = PlayerSnapshot::default();
         assert_eq!(page_count(&snapshot), 1);
         assert_eq!(clamp_page(&snapshot, usize::MAX), 0);
+    }
+
+    #[tokio::test]
+    async fn slash_page_reports_out_of_range_and_button_page_clamps() {
+        let (gateway_control, _controls) = tokio::sync::mpsc::channel(1);
+        let state = AppState::new(gateway_control);
+        let guild = GuildId::new(42);
+        let (slash, _) = render(&state, guild, View::Queue(2), None, false).await;
+        assert_eq!(
+            slash.description.as_deref(),
+            Some("Queue page 3 does not exist. There is 1 page.")
+        );
+        let (button, _) = render(&state, guild, View::Queue(2), None, true).await;
+        assert_eq!(button.description.as_deref(), Some("The queue is empty."));
     }
 
     #[test]

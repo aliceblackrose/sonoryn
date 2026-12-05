@@ -363,7 +363,7 @@ impl VoiceManager {
         gateway: &mut GatewayConnection,
         bot_id: UserId,
     ) {
-        if self.players.read().await.snapshot(guild_id).is_idle() {
+        if self.players.read().await.is_idle(guild_id) {
             return;
         }
         let (response, _result) = oneshot::channel();
@@ -818,7 +818,7 @@ async fn run_voice_worker(
     );
 
     let mut volume_percent = resume.map_or(100, |state| state.volume_percent.min(100));
-    let current = players.read().await.snapshot(guild_id).now_playing;
+    let current = players.read().await.now_playing(guild_id).cloned();
     let mut active = if let Some(track) = current {
         let restored = resume.filter(|state| state.track_id == Some(track.id));
         let position = restored.map_or(Duration::ZERO, |state| {
@@ -953,7 +953,7 @@ async fn run_voice_worker(
                                 ));
                                 continue;
                             }
-                            let current = players.snapshot(guild_id).now_playing;
+                            let current = players.now_playing(guild_id).cloned();
                             if let Some(current) = current
                                 && players.finish_current(guild_id, current.id)
                             {
@@ -990,10 +990,7 @@ async fn run_voice_worker(
                             continue;
                         };
                         let track_id = playback.track_id;
-                        let current = {
-                            let players = players.read().await;
-                            players.snapshot(guild_id).now_playing
-                        };
+                        let current = playback.track.clone();
                         let speaking = playback.speaking;
                         playback.cancel();
                         if speaking
@@ -1003,8 +1000,8 @@ async fn run_voice_worker(
                             break VoiceWorkerStopReason::VoiceFailed(error.to_string());
                         }
                         let finished = players.write().await.finish_current(guild_id, track_id);
-                        if finished && let Some(track) = current {
-                            history.write().await.push(guild_id, track);
+                        if finished {
+                            history.write().await.push(guild_id, current);
                         }
                         active = start_next_playback(
                             guild_id,
@@ -1244,11 +1241,7 @@ async fn run_voice_worker(
             }
             VoiceWorkerInput::IdleTimeout => {
                 idle_deadline = None;
-                let snapshot = {
-                    let players = players.read().await;
-                    players.snapshot(guild_id)
-                };
-                if snapshot.is_idle() {
+                if players.read().await.is_idle(guild_id) {
                     info!(
                         guild_id = guild_id.get(),
                         idle_seconds = IDLE_TIMEOUT.as_secs(),

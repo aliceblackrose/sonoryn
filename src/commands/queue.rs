@@ -15,7 +15,7 @@ use crate::{
     state::AppState,
 };
 
-const QUEUE_PAGE_SIZE: usize = 10;
+pub(super) const QUEUE_PAGE_SIZE: usize = 10;
 const HISTORY_PREVIEW_LIMIT: usize = 10;
 const TRACK_TITLE_LIMIT: usize = 64;
 
@@ -152,19 +152,18 @@ fn page_index(page: i64) -> Option<usize> {
 }
 
 pub(super) fn render_queue_page(snapshot: &PlayerSnapshot, page_index: usize) -> String {
-    if snapshot.is_idle() {
-        return "The queue is empty.".to_owned();
-    }
-
     let page_count = snapshot.queue.len().max(1).div_ceil(QUEUE_PAGE_SIZE);
     if page_index >= page_count {
         return format!(
             "Queue page {} does not exist. There {} {} page{}.",
-            page_index + 1,
+            page_index as u128 + 1,
             if page_count == 1 { "is" } else { "are" },
             page_count,
             if page_count == 1 { "" } else { "s" }
         );
+    }
+    if snapshot.is_idle() {
+        return "The queue is empty.".to_owned();
     }
 
     let mut output = String::new();
@@ -419,6 +418,13 @@ mod tests {
         assert_eq!(
             render_queue_page(&snapshot, 2),
             "Queue page 3 does not exist. There is 1 page."
+        );
+        assert_eq!(
+            render_queue_page(&PlayerSnapshot::default(), usize::MAX),
+            format!(
+                "Queue page {} does not exist. There is 1 page.",
+                usize::MAX as u128 + 1
+            )
         );
     }
 

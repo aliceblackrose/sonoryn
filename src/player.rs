@@ -22,6 +22,13 @@ pub enum LoopMode {
     Queue,
 }
 
+/// The current location of an outstanding track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackPosition {
+    Playing,
+    Queued(usize),
+}
+
 /// Read-only copy of one guild's playback state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
@@ -89,6 +96,36 @@ impl PlayerManager {
             .get(&guild_id)
             .map(GuildPlayer::snapshot)
             .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn now_playing(&self, guild_id: GuildId) -> Option<&Track> {
+        self.players.get(&guild_id)?.now_playing.as_ref()
+    }
+
+    #[must_use]
+    pub fn is_idle(&self, guild_id: GuildId) -> bool {
+        self.players
+            .get(&guild_id)
+            .is_none_or(|player| player.now_playing.is_none() && player.queue.is_empty())
+    }
+
+    /// Returns the active status or one-based queue position in the current state.
+    #[must_use]
+    pub fn track_position(&self, guild_id: GuildId, track_id: TrackId) -> Option<TrackPosition> {
+        let player = self.players.get(&guild_id)?;
+        if player
+            .now_playing
+            .as_ref()
+            .is_some_and(|track| track.id == track_id)
+        {
+            return Some(TrackPosition::Playing);
+        }
+        player
+            .queue
+            .iter()
+            .position(|track| track.id == track_id)
+            .map(|index| TrackPosition::Queued(index + 1))
     }
 
     #[must_use]
@@ -314,7 +351,7 @@ mod tests {
 
     use gloamwire::model::{GuildId, UserId};
 
-    use super::{LoopMode, MAX_GUILD_TRACKS, MAX_TOTAL_TRACKS, PlayerManager};
+    use super::{LoopMode, MAX_GUILD_TRACKS, MAX_TOTAL_TRACKS, PlayerManager, TrackPosition};
     use crate::media::{
         RequestedBy, ResolvedTrack, Track, TrackId, TrackMetadata, TrackRequest, TrackSource,
     };
@@ -340,6 +377,40 @@ mod tests {
             RequestedBy::new(UserId::new(7)),
             resolved(id, title),
         )
+    }
+
+    #[test]
+    fn track_position_follows_queue_changes_after_enqueue() {
+        let guild = GuildId::new(1);
+        let mut players = PlayerManager::new();
+        assert!(players.is_idle(guild));
+
+        players.enqueue(guild, track(1, "first"));
+        let requested = TrackId::new(2);
+        assert_eq!(players.enqueue(guild, track(2, "second")), 2);
+        assert!(!players.is_idle(guild));
+        assert_eq!(
+            players.track_position(guild, requested),
+            Some(TrackPosition::Queued(2))
+        );
+
+        let first = players.start_next(guild).expect("first track");
+        assert_eq!(players.now_playing(guild), Some(&first));
+        assert_eq!(
+            players.track_position(guild, requested),
+            Some(TrackPosition::Queued(1))
+        );
+        assert!(players.finish_current(guild, first.id));
+        players.start_next(guild).expect("second track");
+        assert!(!players.is_idle(guild));
+        assert_eq!(
+            players.track_position(guild, requested),
+            Some(TrackPosition::Playing)
+        );
+
+        players.clear(guild);
+        assert!(players.is_idle(guild));
+        assert_eq!(players.track_position(guild, requested), None);
     }
 
     #[test]
